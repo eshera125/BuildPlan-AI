@@ -1,0 +1,67 @@
+# Secrets and local config
+.env
+.env.*
+!.env.example
+!.env.*.example
+*.key
+*.pem
+credentials.json
+secrets/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+*.egg-info/
+.pybuild/
+
+# JavaScript / builds
+node_modules/
+dist/
+build/
+.vite/
+coverage/
+*.tsbuildinfo
+playwright-report/
+test-results/
+
+# Local application data and outputs
+data/
+uploads/
+exports/
+backups/
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.log
+*.xlsx
+*.xlsm
+*.xls
+*.pdf
+*.mpp
+~$*
+# Prefer generated synthetic fixtures; allow reviewed synthetic binaries only explicitly.
+
+# Editors, OS, local agent state
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.swp
+.codex/
+.antigravity/
+.gemini/
+.claude/
+
+# Keep lock files and migrations tracked.
