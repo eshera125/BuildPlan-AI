@@ -37,7 +37,11 @@ export class MemoryMvpStorage implements MvpStorageAdapter {
 
   exportBackup(
     currentDb: PersistedMvpDatabase,
-    options?: { scope?: 'full' | 'database_only'; embeddedFiles?: BackupEnvelope['embeddedFiles'] },
+    options?: {
+      scope?: 'full' | 'database_only';
+      embeddedFiles?: BackupEnvelope['embeddedFiles'];
+      missingSourceFiles?: BackupEnvelope['missingSourceFiles'];
+    },
   ): BackupEnvelope {
     const cloned = structuredClone(currentDb);
     const scope = options?.scope ?? (options?.embeddedFiles ? 'full' : 'database_only');
@@ -49,6 +53,9 @@ export class MemoryMvpStorage implements MvpStorageAdapter {
       sha256: crypto.createHash('sha256').update(JSON.stringify(cloned)).digest('hex'),
       data: cloned,
       ...(options?.embeddedFiles ? { embeddedFiles: options.embeddedFiles } : {}),
+      ...(options?.missingSourceFiles && options.missingSourceFiles.length > 0
+        ? { missingSourceFiles: options.missingSourceFiles }
+        : {}),
     };
   }
 

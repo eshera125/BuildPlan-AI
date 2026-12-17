@@ -1,4 +1,8 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import zlib from 'node:zlib';
 import express from 'express';
 import multer from 'multer';
 import { z } from 'zod';
@@ -36,10 +40,56 @@ import { type BackupEnvelope, detectRuntimeEnvironment } from '../storage/storag
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: {
-    fileSize: 15 * 1024 * 1024, // 15 MB max
+    fileSize: 15 * 1024 * 1024, // 15 MB max for single estimate workbook
     files: 1,
   },
 });
+
+const restoreTmpDir = path.join(os.tmpdir(), 'buildplan-ai-restore');
+
+const restoreUpload = multer({
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => {
+      try {
+        fs.mkdirSync(restoreTmpDir, { recursive: true });
+        cb(null, restoreTmpDir);
+      } catch (err) {
+        cb(err as Error, restoreTmpDir);
+      }
+    },
+    filename: (_req, _file, cb) => {
+      cb(null, `restore_${Date.now()}_${crypto.randomUUID().slice(0, 8)}.tmp`);
+    },
+  }),
+  limits: {
+    fileSize: 512 * 1024 * 1024, // 512 MB max for large full backups with many Excel files
+    files: 1,
+  },
+});
+
+function streamBackupEnvelopeJson(res: express.Response, envelope: BackupEnvelope): void {
+  res.write('{');
+  res.write(`"format":${JSON.stringify(envelope.format)},`);
+  if (envelope.scope !== undefined) {
+    res.write(`"scope":${JSON.stringify(envelope.scope)},`);
+  }
+  res.write(`"exportedAt":${JSON.stringify(envelope.exportedAt)},`);
+  res.write(`"schemaVersion":${JSON.stringify(envelope.schemaVersion)},`);
+  res.write(`"sha256":${JSON.stringify(envelope.sha256)},`);
+  res.write(`"data":${JSON.stringify(envelope.data)}`);
+  if (envelope.embeddedFiles !== undefined) {
+    res.write(',"embeddedFiles":[');
+    for (let i = 0; i < envelope.embeddedFiles.length; i += 1) {
+      if (i > 0) res.write(',');
+      res.write(JSON.stringify(envelope.embeddedFiles[i]));
+    }
+    res.write(']');
+  }
+  if (envelope.missingSourceFiles && envelope.missingSourceFiles.length > 0) {
+    res.write(`,"missingSourceFiles":${JSON.stringify(envelope.missingSourceFiles)}`);
+  }
+  res.end('}');
+}
 
 const createProjectSchema = z.object({
   name: z.string().trim().min(1, 'Укажите название объекта').max(180),
@@ -1434,23 +1484,26 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
     res.json(getPublicOpenRouterSettings(db.openRouter));
   });
 
-  // --- P7 / P7.1 Storage Backup & Restore (Full archive with original estimates OR database_only) ---
-  router.get('/storage/backup', (req, res) => {
-    const scope = req.query.scope === 'database_only' ? 'database_only' : 'full';
-    const envelope = store.exportBackup({ scope });
-    const stamp = envelope.exportedAt.slice(0, 19).replace(/[:T]/g, '-');
-    const suffix = scope === 'full' ? 'Full' : 'DBOnly';
-    res.setHeader('Content-Type', 'application/json; charset=utf-8');
-    res.setHeader(
-      'Content-Disposition',
-      `attachment; filename="BuildPlan_Backup_${suffix}_${stamp}.json"`,
-    );
-    res.json(envelope);
+  // --- P7 / P7.1 / P7.2 Storage Backup & Restore (Full archive with original estimates OR database_only) ---
+  router.get('/storage/backup', (req, res, next) => {
+    try {
+      const scope = req.query.scope === 'database_only' ? 'database_only' : 'full';
+      const envelope = store.exportBackup({ scope });
+      const stamp = envelope.exportedAt.slice(0, 19).replace(/[:T]/g, '-');
+      const suffix = scope === 'full' ? 'Full' : 'DBOnly';
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="BuildPlan_Backup_${suffix}_${stamp}.json"`,
+      );
+      streamBackupEnvelopeJson(res, envelope);
+    } catch (err) {
+      next(err);
+    }
   });
 
   router.post('/storage/restore', (req, res, next) => {
-    try {
-      const envelope = req.body as BackupEnvelope;
+    const finishRestore = (envelope: BackupEnvelope) => {
       const result = store.importBackupWithStats(envelope);
       res.json({
         status: 'restored',
@@ -1462,6 +1515,59 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
         restoredFilesCount: result.restoredFilesCount,
         storageMode: store.getStorageMode(),
       });
+    };
+
+    if (req.is('multipart/form-data')) {
+      restoreUpload.single('file')(req, res, (uploadErr) => {
+        if (uploadErr) {
+          res.status(413).json({
+            code: 'BACKUP_UPLOAD_ERROR',
+            message:
+              uploadErr instanceof Error
+                ? `Ошибка загрузки файла резервной копии: ${uploadErr.message}`
+                : 'Ошибка загрузки файла резервной копии.',
+          });
+          return;
+        }
+        const uploaded = req.file;
+        if (!uploaded) {
+          res.status(400).json({
+            code: 'MISSING_BACKUP_FILE',
+            message: 'Не передан файл резервной копии (поле file).',
+          });
+          return;
+        }
+        try {
+          const rawBuf = fs.readFileSync(uploaded.path);
+          const isGzip = rawBuf.length >= 2 && rawBuf[0] === 0x1f && rawBuf[1] === 0x8b;
+          const jsonText = (isGzip ? zlib.gunzipSync(rawBuf) : rawBuf).toString('utf-8');
+          let envelope: BackupEnvelope;
+          try {
+            envelope = JSON.parse(jsonText) as BackupEnvelope;
+          } catch {
+            res.status(400).json({
+              code: 'INVALID_BACKUP_JSON',
+              message: 'Файл резервной копии не является корректным JSON.',
+            });
+            return;
+          }
+          finishRestore(envelope);
+        } catch (err) {
+          next(err);
+        } finally {
+          try {
+            fs.rmSync(uploaded.path, { force: true });
+          } catch {
+            // ignore temp cleanup failure
+          }
+        }
+      });
+      return;
+    }
+
+    try {
+      const envelope = req.body as BackupEnvelope;
+      finishRestore(envelope);
     } catch (err) {
       next(err);
     }

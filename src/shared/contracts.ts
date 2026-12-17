@@ -180,6 +180,8 @@ export interface HealthResponse {
   engineVersion: string;
   storageMode: 'sqlite' | 'file' | 'memory';
   runtimeEnvironment?: 'local' | 'cloud_preview';
+  instanceId?: string;
+  nodeVersion?: string;
   timestamp: string;
 }
 

@@ -408,6 +408,24 @@ export async function restoreStorageBackup(envelope: unknown): Promise<{
   return parseJson(res);
 }
 
+export async function restoreStorageBackupFile(file: File): Promise<{
+  status: string;
+  scope?: string;
+  projectsCount: number;
+  scenariosCount: number;
+  estimateVersionsCount: number;
+  baselinesCount: number;
+  restoredFilesCount?: number;
+}> {
+  const form = new FormData();
+  form.append('file', file);
+  const res = await fetch('/api/v1/mvp/storage/restore', {
+    method: 'POST',
+    body: form,
+  });
+  return parseJson(res);
+}
+
 export function triggerBlobDownload(blob: Blob, fileName: string): void {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');

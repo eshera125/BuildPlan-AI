@@ -30,6 +30,12 @@ export interface EmbeddedBackupFile {
   contentBase64: string;
 }
 
+export interface MissingBackupSourceFile {
+  sourceFileId: string;
+  storedRelativePath: string;
+  originalName: string;
+}
+
 export interface BackupEnvelope {
   format: 'buildplan-ai-backup-v1' | 'buildplan-ai-backup-v2';
   scope?: 'full' | 'database_only';
@@ -38,6 +44,7 @@ export interface BackupEnvelope {
   sha256: string;
   data: PersistedMvpDatabase;
   embeddedFiles?: EmbeddedBackupFile[];
+  missingSourceFiles?: MissingBackupSourceFile[];
 }
 
 export interface MvpStorageAdapter {
@@ -47,7 +54,11 @@ export interface MvpStorageAdapter {
   save(db: PersistedMvpDatabase): void;
   exportBackup(
     currentDb: PersistedMvpDatabase,
-    options?: { scope?: 'full' | 'database_only'; embeddedFiles?: EmbeddedBackupFile[] },
+    options?: {
+      scope?: 'full' | 'database_only';
+      embeddedFiles?: EmbeddedBackupFile[];
+      missingSourceFiles?: MissingBackupSourceFile[];
+    },
   ): BackupEnvelope;
   importBackup(envelope: BackupEnvelope): PersistedMvpDatabase;
   close(): void;

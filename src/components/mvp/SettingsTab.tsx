@@ -3,7 +3,7 @@ import { Database, Download, ShieldCheck, Upload } from 'lucide-react';
 import type { ImportProfile, OpenRouterPublicSettings } from '../../shared/mvpContracts';
 import {
   downloadStorageBackup,
-  restoreStorageBackup,
+  restoreStorageBackupFile,
   triggerBlobDownload,
 } from '../../api/mvpClient';
 import { formatRuTimestamp } from '../../utils/formatters';
@@ -86,9 +86,7 @@ export function SettingsTab({
     setError(null);
     setNotice(null);
     try {
-      const text = await file.text();
-      const parsed = JSON.parse(text) as unknown;
-      const res = await restoreStorageBackup(parsed);
+      const res = await restoreStorageBackupFile(file);
       await onStorageRestored();
       const filesSuffix =
         res.restoredFilesCount !== undefined ? `, исходных файлов смет: ${res.restoredFilesCount}` : '';
@@ -278,7 +276,7 @@ export function SettingsTab({
               <input
                 ref={restoreInputRef}
                 type="file"
-                accept=".json"
+                accept=".json,.gz"
                 className="hidden"
                 onChange={(e) => {
                   const f = e.target.files?.[0];

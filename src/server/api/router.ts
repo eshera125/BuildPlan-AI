@@ -72,21 +72,50 @@ function formatZodError(error: z.ZodError): ApiErrorResponse {
   };
 }
 
-export function createApiRouter(store: P0ScenarioStore, mvpStore?: MvpDataStore): express.Router {
+export interface ApiRouterOptions {
+  instanceId?: string;
+  onGracefulShutdown?: () => void;
+}
+
+export function createApiRouter(
+  store: P0ScenarioStore,
+  mvpStore?: MvpDataStore,
+  options?: ApiRouterOptions,
+): express.Router {
   const router = express.Router();
+  const instanceId = options?.instanceId ?? process.env.APP_INSTANCE_TOKEN?.trim() ?? undefined;
 
   router.get('/health', (_req, res) => {
     const payload: HealthResponse = {
       status: 'ok',
       app: 'BuildPlan AI',
-      phase: 'MVP Hardened (P0–P7)',
+      phase: 'MVP Hardened (P0–P7.2)',
       engineVersion: ENGINE_VERSION,
       storageMode: mvpStore ? mvpStore.getStorageMode() : store.getStorageMode(),
       runtimeEnvironment: detectRuntimeEnvironment(),
+      ...(instanceId ? { instanceId } : {}),
+      nodeVersion: process.version,
       timestamp: new Date().toISOString(),
     };
     res.json(payload);
   });
+
+  if (instanceId && options?.onGracefulShutdown) {
+    router.post('/internal/shutdown', (req, res) => {
+      const provided = String(req.headers['x-buildplan-instance-token'] ?? '').trim();
+      if (!provided || provided !== instanceId) {
+        res.status(403).json({
+          code: 'FORBIDDEN_SHUTDOWN',
+          message: 'Некорректный токен экземпляра BuildPlan AI.',
+        });
+        return;
+      }
+      res.status(202).json({ status: 'shutting_down' });
+      setTimeout(() => {
+        options.onGracefulShutdown?.();
+      }, 40);
+    });
+  }
 
   router.get('/demo/p0', (_req, res) => {
     const defaultPreset = SYNTHETIC_DEMO_PRESETS[0];

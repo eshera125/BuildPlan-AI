@@ -1,17 +1,18 @@
-# Архитектура MVP (актуализировано в фазе P7)
+# Архитектура MVP (актуализировано в фазе P7.2)
 
 ## Фактический стек и ограничения
 
-Модульный монолит на **TypeScript + Node.js 22 + Express 4 + Zod + `decimal.js` + SQLite (`node:sqlite`)** и фронтенд **React 19 + TypeScript + Vite 6 + Tailwind CSS v4** в едином репозитории.
+Модульный монолит на **TypeScript + Node.js 22 + Express 4 + Zod + `decimal.js` + SQLite (`node:sqlite`)**, фронтенд **React 19 + TypeScript + Vite 6 + Tailwind CSS v4** и отдельный автономный Windows-лаунчер в `launcher/` на **C# / .NET 10 WinForms** (self-contained `win-x64`, без Electron/Tauri/Docker/Python).
 
 - **Точная арифметика**: `decimal.js` (`ROUND_HALF_UP` до `0.01`) во всех финансовых и ресурсных модулях; денежные значения и объёмы в JSON и SQLite хранятся каноническими строками (без `Number`/float).
-- **Импорт и экспорт**: `exceljs` (MIT) для безопасного read-only чтения `.xlsx/.xlsm` (без исполнения макросов и пересчёта формул) и выпуска редактируемых нативных `.xlsx`; `pdfkit` (MIT) с автопоиском кириллических TTF-шрифтов и горизонтальной пагинацией периодов для многостраничных векторных PDF (A3/A4); `multer` (MIT, лимит 25 МБ в памяти) для загрузки файлов.
+- **Импорт и экспорт**: `exceljs` (MIT) для безопасного read-only чтения `.xlsx/.xlsm` (без исполнения макросов и пересчёта формул) и выпуска редактируемых нативных `.xlsx`; `pdfkit` (MIT) с автопоиском кириллических TTF-шрифтов и горизонтальной пагинацией периодов для многостраничных векторных PDF (A3/A4); `multer` (MIT, 25 МБ в памяти для смет и дисковый приём до 512 МБ для крупных резервных копий `.json`/`.json.gz`).
 - **График и численность**: собственный детерминированный React/SVG-компонент диаграммы Ганта (`ScheduleTab`) и график численности (переключатель дневного окна и помесячной агрегации без 1-годичного усечения).
-- **Хранение данных**: транзакционная реляционная БД SQLite через встроенный модуль Node.js 22 `node:sqlite` (`data/buildplan.sqlite`, WAL, `PRAGMA foreign_keys = ON`), без нативных C++-аддонов, Docker, Redis, Firebase или платных сервисов. Реализован изолированный интерфейс `MvpStorageAdapter` (`SqliteMvpStorage` для приложения и `MemoryMvpStorage` только для unit/API-тестов), автоматическая миграция из legacy `data/mvp_state.json` с резервной копией, а также экспорт/восстановление резервных копий с проверкой SHA-256.
-- **ИИ-адаптер**: опциональный серверный клиент OpenRouter (`src/server/ai/openRouterAdapter.ts`) с явным согласием пользователя, батчингом (до 40 позиций), SSRF-валидацией URL, строгой Zod-валидацией, пометкой всех ответов `unconfirmed_proposal` и локальным детерминированным fallback. Встроенного учёта токенов/расходов OpenRouter в MVP нет.
+- **Хранение данных**: транзакционная реляционная БД SQLite через встроенный модуль Node.js 22 `node:sqlite` (`buildplan.sqlite`, WAL, `PRAGMA foreign_keys = ON`), без нативных C++-аддонов, Docker, Redis, Firebase или платных сервисов. Реализованы интерфейс `MvpStorageAdapter` (`SqliteMvpStorage` и `MemoryMvpStorage` для тестов), строгая полнота full-бэкапов (отказ при отсутствующих файлах), 3-фазное атомарное восстановление БД и исходников с откатом обоих при сбое и потоковая/multipart передача крупных архивов > 32 МБ.
+- **ИИ-адаптер**: опциональный серверный клиент OpenRouter (`src/server/ai/openRouterAdapter.ts`) с явным согласием пользователя, гибридным режимом, батчингом (до 40 позиций), HTTPS allowlist (`openrouter.ai`, `api.openrouter.ai`), строгой Zod-валидацией, пометкой всех ответов `unconfirmed_proposal` и локальным детерминированным fallback. Встроенного учёта токенов/расходов OpenRouter в MVP нет.
 - **Режимы запуска**:
-  - **Локальный запуск (Windows / Linux / macOS)**: по умолчанию `APP_HOST=127.0.0.1`, `APP_PORT=3000`, строгий локальный CORS, рабочие файлы в локальном `data/` (настраивается через `APP_DATA_DIR`). Для Windows предусмотрены `scripts/setup.ps1` и `scripts/start.ps1`.
-  - **Google AI Studio Preview**: при `CLOUD_PREVIEW` / облачном окружении сервер слушает `0.0.0.0:3000`, в интерфейсе отображается явное уведомление о временном характере контейнера Preview и рекомендации скачивать резервную копию (`.json`).
+  - **Автономный Windows-дистрибутив (`BuildPlan.exe`)**: C#/.NET 10 WinForms-лаунчер запускает скомпилированный сервер (`dist-server/server/prodServer.js`) через комплектный Node.js `22.14.0` без Vite/tsx/devDependencies на свободном порту `127.0.0.1`, проверяет подлинность (`instanceId` в `/api/v1/health`), открывает **Microsoft Edge App Mode** (`--app=...` с изолированным `--user-data-dir`, fallback в браузер по умолчанию), управляет экземпляром из системного трея, предотвращает дубли через `Mutex` + Named Pipe и хранит данные в `%LOCALAPPDATA%\BuildPlanAI\`.
+  - **Локальный запуск из исходников (Windows / Linux / macOS)**: `npm run dev` (разработка) или `npm run build:prod && npm run start:prod` (production на `127.0.0.1`).
+  - **Google AI Studio Preview**: при `CLOUD_PREVIEW` / облачном окружении сервер слушает `0.0.0.0:3000`, в интерфейсе отображается явное уведомление о временном характере контейнера Preview и рекомендации скачивать резервную копию.
 
 ## Структура репозитория
 
@@ -20,22 +21,28 @@ BuildPlan-AI/
   AGENTS.md
   README.md
   START.md
-  server.ts                           # Точка входа Express + Vite (dev) / static dist (prod)
+  server.ts                           # Точка входа разработки (Express + Vite) / делегирование --prod
+  tsconfig.server.json                # Компиляция автономного production-сервера в dist-server/
+  .github/workflows/windows-build.yml # Сборка портативного дистрибутива Windows x64 в GitHub Actions
   .env.example
   package.json
-  docs/                               # ТЗ, архитектура, расчёты, экспорт, импорт, ADR, статус
-  scripts/                            # setup.ps1, start.ps1 (Windows)
+  docs/                               # ТЗ, архитектура, расчёты, экспорт, импорт, WINDOWS_INSTALL, ADR, статус
+  scripts/                            # setup.ps1, start.ps1, build-portable-windows.ps1
+  launcher/                           # C#/.NET 10 WinForms-лаунчер (BuildPlan.exe, трей, Edge App Mode, xUnit)
   src/
     shared/
-      contracts.ts                    # Базовые доменные типы (TaxBasis, SupplyMode, StaffingType, P0)
+      contracts.ts                    # Базовые доменные типы (TaxBasis, SupplyMode, StaffingType, P0, Health)
       mvpContracts.ts                 # Полные контракты MVP (DTO, Decimal-строки)
     types/
       node-sqlite.d.ts                # Типы для встроенного node:sqlite (Node 22)
     server/
-      app.ts                          # Фабрика Express, локальный/preview CORS, загрузка .env
+      app.ts                          # Фабрика Express, жизненный цикл SQLite, локальный/preview режимы
+      prodServer.ts                   # Автономный production-сервер без Vite/tsx (CWD-независимый, 127.0.0.1)
+      security/
+        localApiGuard.ts              # Защита локального API от сторонних Origin/Referer/cross-site/Host
       api/
-        router.ts                     # REST API P0 (/api/v1)
-        mvpRouter.ts                  # REST API MVP (/api/v1/mvp)
+        router.ts                     # REST API P0 (/api/v1), /health (instanceId), /internal/shutdown
+        mvpRouter.ts                  # REST API MVP (/api/v1/mvp) + multipart/gzip restore >32 МБ
       calculation/
         decimalUtils.ts               # Безопасная арифметика decimal.js
         calendar.ts                   # Рабочий календарь, вехи, pro-rata оклады по месяцам
@@ -68,6 +75,8 @@ BuildPlan-AI/
     api.test.ts                       # API P0
     mvp.test.ts                       # Приёмочные тесты MVP (C01–C11, S01–S06, I01–I06, U01–U05)
     p7_hardening.test.ts              # Финансовые, ресурсные, SQLite, AI и экспортные регрессии P7
+    p7_1_corrections.test.ts          # Регрессионные тесты P7.1 (финансы, гибридный ИИ, штат, backup v2)
+    p7_2_distribution.test.ts         # Тесты P7.2 (localApiGuard, prodServer, atomic rollback, >32 МБ restore)
     e2e/smoke.spec.ts                 # Playwright E2E smoke-сценарий
   data/                               # gitignored: buildplan.sqlite, uploads/, backups
 ```
@@ -87,17 +96,18 @@ BuildPlan-AI/
 
 | Группа | Маршруты |
 |---|---|
-| Здоровье и загрузка | `GET /api/v1/health`, `GET /bootstrap` (возвращает `storageMode`, `runtimeEnvironment`) |
+| Здоровье и жизненный цикл | `GET /api/v1/health` (включая `instanceId`, `storageMode`, `nodeVersion`), `POST /api/v1/internal/shutdown` (по токену `X-BuildPlan-Instance-Token`), `GET /bootstrap` |
 | Проекты | `POST /projects`, `PATCH /projects/:projectId`, `GET /projects/:projectId/workspace` |
 | Импорт смет | `GET /sample-estimate.xlsx`, `POST /projects/:projectId/import/upload`, `POST /projects/:projectId/import/suggest-structure`, `POST /projects/:projectId/import/confirm` |
 | Версии смет | `PUT /estimate-versions/:versionId/lines`, `POST /estimate-versions/:versionId/confirm`, `POST /estimate-versions/:versionId/adjust-prices`, `POST /estimate-versions/:versionId/classify` |
 | Справочники | `PUT /catalog`, `POST /catalog/learn-mappings` |
 | Сценарии и расчёт | `POST /projects/:projectId/scenarios`, `PUT /scenarios/:scenarioId`, `POST /scenarios/:scenarioId/freeze`, `POST /scenarios/:scenarioId/generate-from-estimate`, `POST /scenarios/:scenarioId/explore`, `GET /scenarios/:scenarioId/schedule-window`, `DELETE /scenarios/:scenarioId` |
 | Базовый план и экспорт | `POST /projects/:projectId/baselines`, `POST /projects/:projectId/export` |
-| Настройки и резервные копии | `PUT /settings/openrouter`, `GET /storage/backup`, `POST /storage/restore` |
+| Настройки и резервные копии | `PUT /settings/openrouter`, `GET /storage/backup` (потоковая отдача), `POST /storage/restore` (`multipart/form-data` до 512 МБ `.json`/`.json.gz` или JSON) |
 
 ## Разделение ответственности
 
-- **Сервер** — единственный источник расчётов, планирования, проверок целостности и хранения. Ошибки записи в SQLite откатывают транзакцию и возвращают HTTP `500` без рассинхронизации памяти и диска.
+- **Сервер** — единственный источник расчётов, планирования, проверок целостности и хранения. Ошибки записи в SQLite откатывают транзакцию и возвращают HTTP `500` без рассинхронизации памяти и диска; ошибки при восстановлении резервной копии атомарно откатывают и SQLite, и загруженные файлы.
 - **Клиент (React)** — форматирование, ввод параметров (ползунки + кнопки + прямой ввод), интерактивная визуализация Ганта и численности (окно/помесячно), никаких дублирующих формул себестоимости/маржи/графика.
-- **Безопасность**: `OPENROUTER_API_KEY` читается только на сервере из `.env`; загруженные книги не исполняются; URL OpenRouter проходит проверку на SSRF (блокировка loopback/link-local/private IP); резервные копии проверяются по контрольной сумме SHA-256.
+- **Windows-лаунчер (`launcher/`)** — жизненный цикл локального Node-сервера (Job Object + корректная остановка собственного процесса), выбор свободного порта `127.0.0.1`, проверка подлинности сервера, открытие Edge App Mode с отдельным профилем, single-instance (`Mutex` + Named Pipe), системный трей, миграция и выбор папки данных.
+- **Безопасность**: `OPENROUTER_API_KEY` читается только сервером из `.env` и вырезается из диагностических логов; загруженные книги не исполняются; URL OpenRouter ограничен HTTPS allowlist (`openrouter.ai`, `api.openrouter.ai`); локальный режим строго биндится на `127.0.0.1` и блокирует запросы со сторонних веб-страниц (`localApiGuard.ts`); резервные копии проверяются по контрольной сумме SHA-256.

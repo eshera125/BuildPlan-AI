@@ -25,12 +25,22 @@ htmlcov/
 # JavaScript / builds
 node_modules/
 dist/
+dist-server/
 build/
+release/
 .vite/
 coverage/
 *.tsbuildinfo
 playwright-report/
 test-results/
+
+# .NET / Windows launcher builds
+launcher/bin/
+launcher/obj/
+launcher/**/bin/
+launcher/**/obj/
+*.zip
+*.zip.sha256
 
 # Local application data and outputs
 data/

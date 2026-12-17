@@ -7,7 +7,10 @@
   "scripts": {
     "dev": "tsx server.ts",
     "start": "tsx server.ts --prod",
+    "start:prod": "node dist-server/server/prodServer.js",
     "build": "vite build",
+    "build:server": "tsc -p tsconfig.server.json",
+    "build:prod": "npm run build && npm run build:server",
     "test": "vitest run",
     "test:watch": "vitest",
     "lint": "tsc --noEmit && eslint ."

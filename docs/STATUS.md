@@ -2,11 +2,11 @@
 
 ## Текущее состояние
 
-- Фаза: **P7 — MVP Hardening & Real Estimate Acceptance** завершена и проверена локально в Node.js 22 (`v22.24.0`); приложение работает в встроенном Preview Google AI Studio на порту 3000 (`storageMode: sqlite`, `runtimeEnvironment: cloud_preview`).
-- Стек зафиксирован в ADR-014, ADR-016 и ADR-017 (TypeScript + Node.js 22 + Express + Zod + `decimal.js` + `node:sqlite` + `exceljs` + `pdfkit` + `multer` + React 19/Vite 6/Tailwind CSS; см. `AGENTS.md`, `docs/ARCHITECTURE.md`, `docs/DECISIONS.md`).
-- API-ключ `OPENROUTER_API_KEY` опционален, читается только сервером из `.env` и никогда не передаётся в браузер; без ключа работают локальный детерминированный подбор по справочнику и автоопределение структуры шапки Excel.
-- Блокеры / непроверенное: не выполнялся запуск PowerShell-скриптов (`scripts/setup.ps1`, `scripts/start.ps1`) и открытие XLSX/PDF в Microsoft Excel на физической ОС Windows; не выполнялся запуск Playwright E2E в реальном Chromium (подготовлена спецификация `tests/e2e/smoke.spec.ts`); не выполнялся живой сетевой вызов к OpenRouter с реальным API-ключом пользователя (адаптер проверен на фейковом транспорте с батчингом, защитой от prompt injection и SSRF).
-- Следующее действие: приёмка P7 пользователем в Preview и на копиях реальных смет Windows/локально.
+- Фаза: **P7.2 — Windows Launcher & Distribution** реализована; серверная, клиентская и тестовая части проверены локально в Linux-контейнере Node.js 22 (`v22.24.0`), Google AI Studio Preview работает на порту 3000 (`storageMode: sqlite`, `runtimeEnvironment: cloud_preview`).
+- Стек зафиксирован в ADR-014, ADR-016, ADR-017, ADR-021 и ADR-022 (TypeScript + Node.js 22 + Express + Zod + `decimal.js` + `node:sqlite` + `exceljs` + `pdfkit` + `multer` + React 19/Vite 6/Tailwind CSS + отдельный Windows-лаунчер `launcher/` на C#/.NET 10 WinForms; см. `AGENTS.md`, `docs/ARCHITECTURE.md`, `docs/WINDOWS_INSTALL.md`, `docs/DECISIONS.md`).
+- API-ключ `OPENROUTER_API_KEY` опционален, читается только сервером из `.env`, вырезается из логов лаунчера и никогда не передаётся в браузер или дистрибутив.
+- Блокеры / непроверенное: в Linux-контейнере сборки отсутствует `.NET 10 SDK` и физическая ОС Windows — **НЕ выполнялись** компиляция C#-проекта `launcher/BuildPlan.Launcher.csproj`, `dotnet test`, запуск workflow `.github/workflows/windows-build.yml` в GitHub Actions, сборка `scripts/build-portable-windows.ps1` и запуск `BuildPlan.exe` / Microsoft Edge App Mode / системного трея на Windows; не выполнялись E2E в реальном Chromium и живой сетевой вызов к OpenRouter с реальным API-ключом.
+- Следующее действие: синхронизировать изменения в GitHub, запустить `.github/workflows/windows-build.yml` (`workflow_dispatch` или тег `v*`) на `windows-latest` и протестировать собранный `BuildPlan-AI-Windows-x64-Portable.zip` на Windows 10/11.
 
 ## Шаблон записи после задачи
 
@@ -189,6 +189,56 @@ Commit (если создан): не создан локально (синхро
 Следующий шаг / кому передано:
 - Синхронизация изменений в GitHub и практическая приёмка MVP пользователем.
 ```
+
+---
+
+### 2026-12-17 — P7.2 Windows Launcher & Distribution
+
+```text
+Дата / ветка / агент: 2026-12-17 / main / AI Studio Build (P7.2 Windows Launcher & Distribution)
+Фаза и задача: P7.2 — автономный Windows-лаунчер (C#/.NET 10 WinForms + Edge App Mode), standalone production-сборка, защита локального API, GitHub Actions portable ZIP и доработки резервного копирования/восстановления
+Что сделано:
+- Windows-лаунчер (`launcher/`, C#/.NET 10 WinForms, `net10.0-windows`, self-contained `win-x64`, `WinExe` без консоли):
+  - `BuildPlan.Launcher.csproj`, валидная иконка `Assets/buildplan.ico`, `Program.cs`, `TrayApplicationContext.cs`, сервисы `AppPaths`, `PortAllocator`, `WindowsJobObject` (гарантированная очистка собственного `node.exe`), `ServerHostManager` (проверка `instanceId` на `/api/v1/health` и мягкая остановка через `/api/v1/internal/shutdown` только собственного PID), `EdgeBrowserLauncher` (автопоиск Edge в реестре и стандартных путях, `--app` + изолированный `--user-data-dir`, fallback в системный браузер), `SingleInstanceIpc` (`Mutex` + Named Pipe `CurrentUserOnly`), `DataMigrationService` (безопасная миграция с предмиграционным бэкапом и подтверждением перезаписи), `DiagnosticsLogger` (с маскированием секретов и токенов).
+  - Системный трей со всеми командами на русском (открыть, перезапустить сервер, открыть папки данных/бэкапов/логов, выбрать папку данных, завершить работу) и хранение в `%LOCALAPPDATA%\BuildPlanAI\` (`data`, `backups`, `logs`, `browser-profile`, `config`).
+  - Модульные тесты лаунчера `launcher/BuildPlan.Launcher.Tests/` (xUnit, 7 тестов).
+- Автономный production-сервер и защита локального API:
+  - `src/server/prodServer.ts` + `tsconfig.server.json` (`npm run build:prod` → `dist/` + `dist-server/`, `npm run start:prod` без Vite/tsx/devDependencies, независимость от CWD, пути с пробелами и кириллицей, запрет нелокального `0.0.0.0` в `local`, ясная ошибка при повреждении `dist/index.html`).
+  - `src/server/security/localApiGuard.ts`: в `local`-режиме блокирует чужие `Origin`, `Sec-Fetch-Site: cross-site`, нелокальные `Host` (DNS-rebinding) и чужие `Referer` на мутациях (`HTTP 403`), сохраняя полную совместимость с Google AI Studio Preview (`cloud_preview`).
+  - В `/api/v1/health` добавлены `instanceId` и `nodeVersion`; добавлен защищённый токеном `POST /api/v1/internal/shutdown`.
+- Доработки резервного копирования и восстановления (раздел 8 P7.1):
+  - `exportBackup({ scope: 'full' })` больше не пропускает молча отсутствующие или повреждённые файлы в `uploads/` — возвращает явную ошибку `STORAGE_READ_ERROR` со списком файлов.
+  - `importBackupWithStats` выполняет 3-фазное атомарное восстановление (staging файлов → коммит SQLite с обязательным предвосстановительным бэкапом → перенос файлов с откатом) и при любом сбое откатывает и SQLite, и файлы, очищая временные каталоги.
+  - `GET /storage/backup` переведён на потоковую запись чанками; `POST /storage/restore` принимает `multipart/form-data` до 512 МБ (с поддержкой `.json` и `.json.gz`) через дисковый буфер с очисткой временного файла в `finally`; клиент `SettingsTab` отправляет файл через `FormData` без лимита 32 МБ JSON.
+- Сборка и CI/CD для Windows:
+  - `scripts/build-portable-windows.ps1` (проверка Node `22.14.0` и `node:sqlite`, `npm run build:prod`, `dotnet publish` self-contained single-file, чистая раскладка с `npm ci --omit=dev`, аудит отсутствия `.sqlite`/`.xlsx`/`.env`/`vite`, живой smoke-тест из папки с пробелами и кириллицей, упаковка `BuildPlan-AI-Windows-x64-Portable.zip` + `.sha256`).
+  - `.github/workflows/windows-build.yml` (`workflow_dispatch` + теги `v*`, `windows-latest`, Node `22.14.0`, `.NET 10.0.x`, `npm ci`, lint, `npm test`, `dotnet test`, упаковка, артефакты Actions и публикация в GitHub Releases на тегах `v*`).
+  - Сгенерирован `package-lock.json` для воспроизводимого `npm ci` и кэширования в GitHub Actions.
+- Документация: создан `docs/WINDOWS_INSTALL.md`, обновлены `README.md`, `AGENTS.md`, `docs/ARCHITECTURE.md`, `docs/ROADMAP.md`, `docs/DECISIONS.md` (ADR-022) и `docs/STATUS.md`.
+Изменённые модули:
+- launcher/{BuildPlan.Launcher.csproj,Program.cs,TrayApplicationContext.cs,Assets/buildplan.ico,Models/*,Services/*,BuildPlan.Launcher.Tests/*}
+- scripts/build-portable-windows.ps1, .github/workflows/windows-build.yml
+- src/server/{prodServer.ts,app.ts,security/localApiGuard.ts,api/router.ts,api/mvpRouter.ts,calculation/decimalUtils.ts,services/mvpStore.ts,storage/storageAdapter.ts,storage/sqliteStorage.ts,storage/memoryStorage.ts}
+- src/shared/contracts.ts, src/api/mvpClient.ts, src/components/mvp/SettingsTab.tsx
+- server.ts, tsconfig.server.json, package.json, package-lock.json, eslint.config.js, .gitignore, .env.example
+- tests/{p7_2_distribution.test.ts,api.test.ts}
+- docs/{WINDOWS_INSTALL.md,ARCHITECTURE.md,ROADMAP.md,DECISIONS.md,STATUS.md}, README.md, AGENTS.md
+Команды проверки и результаты:
+- npm run build:prod (vite build && tsc -p tsconfig.server.json): сборка успешна (dist/ + dist-server/).
+- npm test (Vitest): 6 файлов, 64 из 64 тестов пройдены (включая 8 новых тестов P7.2 в tests/p7_2_distribution.test.ts: localApiGuard, Cloud Preview passthrough, instanceId/shutdown, Cyrillic+spaces prodServer, строгий full backup, атомарный откат БД+файлов, multipart/gzip restore > 33 МБ).
+- Живой smoke-тест скомпилированного сервера (`node dist-server/server/prodServer.js` из CWD `/tmp` с путём с пробелами и кириллицей): пройден (health 200, instanceId совпал, dist/index.html отдан, чужой Origin получил 403, /api/v1/internal/shutdown завершил процесс с кодом 0, buildplan.sqlite создан).
+- npm run lint (tsc --noEmit && eslint .): пройден без ошибок.
+- Проверка Google AI Studio Preview (http://127.0.0.1:3000): GET /, GET /api/v1/health, GET /api/v1/mvp/bootstrap -> 200 OK.
+Что не проверено / блокеры:
+- Компиляция C#/.NET 10 (`dotnet build` / `dotnet publish`) и запуск xUnit-тестов (`dotnet test`) НЕ выполнялись: в Linux-контейнере отсутствует .NET SDK.
+- Workflow `.github/workflows/windows-build.yml` и скрипт `scripts/build-portable-windows.ps1` НЕ запускались в GitHub Actions / на Windows.
+- Запуск `BuildPlan.exe`, Microsoft Edge App Mode, системного трея, single-instance и миграции данных на физической ОС Windows НЕ проверялся.
+Решения и допущения (ссылка на ADR):
+- ADR-022 (Windows-лаунчер на C#/.NET 10 WinForms + Edge App Mode, standalone production-сервер, localApiGuard, атомарное восстановление и multipart/gzip restore >32 МБ).
+Следующий шаг / кому передано:
+- Пользователю: синхронизировать изменения в GitHub, запустить workflow «Build Windows Portable Distribution» (Actions → Run workflow или тег `v*`) и проверить собранный `BuildPlan-AI-Windows-x64-Portable.zip` на Windows.
+```
+
 
 
 

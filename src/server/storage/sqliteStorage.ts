@@ -17,6 +17,7 @@ import type { PersistedMvpDatabase } from '../services/mvpStore.js';
 import {
   type BackupEnvelope,
   type EmbeddedBackupFile,
+  type MissingBackupSourceFile,
   type MvpStorageAdapter,
   StoragePersistenceError,
 } from './storageAdapter.js';
@@ -61,11 +62,15 @@ export class SqliteMvpStorage implements MvpStorageAdapter {
   private readonly backupsDir: string;
   private db: DatabaseSync | null = null;
 
-  constructor(baseDir: string, dbFileName = 'buildplan.sqlite') {
+  constructor(baseDir: string, dbFileName = 'buildplan.sqlite', backupsDir?: string) {
     this.baseDir = path.resolve(baseDir);
     this.location = path.join(this.baseDir, dbFileName);
     this.legacyJsonPath = path.join(this.baseDir, 'mvp_state.json');
-    this.backupsDir = path.join(this.baseDir, 'backups');
+    this.backupsDir = backupsDir?.trim()
+      ? path.resolve(backupsDir.trim())
+      : process.env.APP_BACKUPS_DIR?.trim()
+        ? path.resolve(process.env.APP_BACKUPS_DIR.trim())
+        : path.join(this.baseDir, 'backups');
     this.openAndMigrate();
   }
 
@@ -401,7 +406,11 @@ export class SqliteMvpStorage implements MvpStorageAdapter {
 
   exportBackup(
     currentDb: PersistedMvpDatabase,
-    options?: { scope?: 'full' | 'database_only'; embeddedFiles?: EmbeddedBackupFile[] },
+    options?: {
+      scope?: 'full' | 'database_only';
+      embeddedFiles?: EmbeddedBackupFile[];
+      missingSourceFiles?: MissingBackupSourceFile[];
+    },
   ): BackupEnvelope {
     const cloned = structuredClone(currentDb);
     const scope = options?.scope ?? (options?.embeddedFiles ? 'full' : 'database_only');
@@ -413,6 +422,9 @@ export class SqliteMvpStorage implements MvpStorageAdapter {
       sha256: computePayloadSha256(cloned),
       data: cloned,
       ...(options?.embeddedFiles ? { embeddedFiles: options.embeddedFiles } : {}),
+      ...(options?.missingSourceFiles && options.missingSourceFiles.length > 0
+        ? { missingSourceFiles: options.missingSourceFiles }
+        : {}),
     };
   }
 

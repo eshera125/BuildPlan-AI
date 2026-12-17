@@ -19,7 +19,7 @@ describe('BuildPlan AI P0 REST API (/api/v1)', () => {
     expect(res.status).toBe(200);
     expect(res.body.status).toBe('ok');
     expect(res.body.app).toBe('BuildPlan AI');
-    expect(res.body.phase).toBe('MVP Hardened (P0–P7)');
+    expect(res.body.phase).toBe('MVP Hardened (P0–P7.2)');
     expect(res.body.engineVersion).toBeTruthy();
     expect(JSON.stringify(res.body)).not.toContain('OPENROUTER_API_KEY');
   });

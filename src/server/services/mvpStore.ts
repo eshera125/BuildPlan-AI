@@ -24,6 +24,7 @@ import { SqliteMvpStorage } from '../storage/sqliteStorage.js';
 import {
   type BackupEnvelope,
   type EmbeddedBackupFile,
+  type MissingBackupSourceFile,
   type MvpStorageAdapter,
   StoragePersistenceError,
 } from '../storage/storageAdapter.js';
@@ -1066,6 +1067,7 @@ function buildSeededDatabase(): PersistedMvpDatabase {
 
 export interface MvpDataStoreOptions {
   adapter?: MvpStorageAdapter;
+  backupsDir?: string;
 }
 
 export class MvpDataStore {
@@ -1080,7 +1082,8 @@ export class MvpDataStore {
       ? path.resolve(dataDir.trim())
       : path.resolve(process.cwd(), 'data');
     this.uploadsDir = path.join(this.baseDir, 'uploads');
-    this.adapter = options?.adapter ?? new SqliteMvpStorage(this.baseDir);
+    this.adapter =
+      options?.adapter ?? new SqliteMvpStorage(this.baseDir, 'buildplan.sqlite', options?.backupsDir);
     this.db = buildSeededDatabase();
     this.lastCommittedState = structuredClone(this.db);
     this.init();
@@ -1122,17 +1125,35 @@ export class MvpDataStore {
     }
   }
 
-  exportBackup(options?: { scope?: 'full' | 'database_only' }): BackupEnvelope {
+  exportBackup(options?: {
+    scope?: 'full' | 'database_only';
+    allowMissingFiles?: boolean;
+  }): BackupEnvelope {
     const scope = options?.scope ?? 'full';
     if (scope === 'database_only') {
       return this.adapter.exportBackup(this.db, { scope: 'database_only' });
     }
 
     const embeddedFiles: EmbeddedBackupFile[] = [];
+    const missingFiles: MissingBackupSourceFile[] = [];
+
     for (const sf of this.db.sourceFiles) {
       const buf = this.readSourceFileBuffer(sf.id);
-      if (!buf) continue;
+      if (!buf) {
+        missingFiles.push({
+          sourceFileId: sf.id,
+          storedRelativePath: sf.storedRelativePath,
+          originalName: sf.originalName,
+        });
+        continue;
+      }
       const actualSha = crypto.createHash('sha256').update(buf).digest('hex');
+      if (sf.sha256 && actualSha !== sf.sha256) {
+        throw new StoragePersistenceError(
+          'STORAGE_READ_ERROR',
+          `Исходный файл сметы «${sf.originalName}» повреждён на диске (не совпадает SHA-256). Полный архив не может быть сформирован.`,
+        );
+      }
       embeddedFiles.push({
         sourceFileId: sf.id,
         storedRelativePath: sf.storedRelativePath,
@@ -1142,9 +1163,18 @@ export class MvpDataStore {
       });
     }
 
+    if (missingFiles.length > 0 && !options?.allowMissingFiles) {
+      const names = missingFiles.map((m) => `«${m.originalName}» (${m.storedRelativePath})`).join(', ');
+      throw new StoragePersistenceError(
+        'STORAGE_READ_ERROR',
+        `Невозможно создать полный архив: отсутствуют исходные файлы смет на диске (${missingFiles.length}): ${names}. Восстановите файлы или выгрузите копию «Только БД».`,
+      );
+    }
+
     return this.adapter.exportBackup(this.db, {
       scope: 'full',
       embeddedFiles,
+      ...(missingFiles.length > 0 ? { missingSourceFiles: missingFiles } : {}),
     });
   }
 
@@ -1152,14 +1182,18 @@ export class MvpDataStore {
     return this.importBackupWithStats(envelope).db;
   }
 
-  importBackupWithStats(envelope: BackupEnvelope): {
+  importBackupWithStats(
+    envelope: BackupEnvelope,
+    options?: { _failFileCommitAtIndex?: number },
+  ): {
     db: PersistedMvpDatabase;
     restoredFilesCount: number;
     scope: 'full' | 'database_only';
   } {
-    // Validate all embedded file paths stay strictly inside uploadsDir BEFORE modifying SQLite!
+    // 1. Validate all embedded file paths & SHA-256 BEFORE modifying SQLite or disk
     const preparedFiles: Array<{
       sourceFileId: string;
+      storedRelativePath: string;
       resolvedPath: string;
       buffer: Buffer;
     }> = [];
@@ -1188,32 +1222,151 @@ export class MvpDataStore {
             `Контрольная сумма файла «${ef.originalName || ef.sourceFileId}» не совпадает — восстановление отменено.`,
           );
         }
-        preparedFiles.push({ sourceFileId: ef.sourceFileId, resolvedPath, buffer: buf });
+        preparedFiles.push({
+          sourceFileId: ef.sourceFileId,
+          storedRelativePath: cleanRel,
+          resolvedPath,
+          buffer: buf,
+        });
       }
     }
 
-    const restored = this.adapter.importBackup(envelope);
+    // For a full backup, verify no sourceFiles referenced by DB are silently missing from embeddedFiles
+    const effectiveScope =
+      envelope?.scope ?? (preparedFiles.length > 0 ? 'full' : 'database_only');
+    if (
+      effectiveScope === 'full' &&
+      envelope?.data &&
+      Array.isArray(envelope.data.sourceFiles) &&
+      envelope.data.sourceFiles.length > 0
+    ) {
+      const embeddedIds = new Set(preparedFiles.map((f) => f.sourceFileId));
+      const allowedMissingIds = new Set(
+        (envelope.missingSourceFiles ?? []).map((m) => m.sourceFileId),
+      );
+      const missingInArchive = envelope.data.sourceFiles.filter(
+        (sf) => !embeddedIds.has(sf.id) && !allowedMissingIds.has(sf.id),
+      );
+      if (missingInArchive.length > 0) {
+        throw new StoragePersistenceError(
+          'STORAGE_WRITE_ERROR',
+          `Полный архив неполон: отсутствуют вложенные файлы смет (${missingInArchive.map((m) => m.originalName).join(', ')}). Восстановление отменено.`,
+        );
+      }
+    }
 
-    // Restore original uploaded estimate files on disk + in-memory cache
-    if (preparedFiles.length > 0) {
-      if (this.adapter.mode === 'sqlite') {
+    // Snapshot previous state for atomic rollback if either DB or file commit fails
+    const prevDb = structuredClone(this.db);
+    const prevCommitted = structuredClone(this.lastCommittedState);
+    const prevPersistedDb = this.adapter.load();
+    const prevMemBuffers = new Map(this.memoryFileBuffers);
+
+    const txId = crypto.randomUUID().slice(0, 8);
+    const stagingDir = path.join(this.uploadsDir, `.restore_staging_${txId}`);
+    const rollbackDir = path.join(this.uploadsDir, `.restore_rollback_${txId}`);
+    const appliedFileOps: Array<{
+      targetPath: string;
+      hadOriginal: boolean;
+      rollbackPath?: string;
+    }> = [];
+    let dbCommitted = false;
+
+    try {
+      // Phase 1: Stage all embedded files on disk first (verifies permissions & disk space before touching DB)
+      if (this.adapter.mode === 'sqlite' && preparedFiles.length > 0) {
         fs.mkdirSync(this.uploadsDir, { recursive: true });
-      }
-      for (const pf of preparedFiles) {
-        if (this.adapter.mode === 'sqlite') {
-          fs.writeFileSync(pf.resolvedPath, pf.buffer);
+        fs.mkdirSync(stagingDir, { recursive: true });
+        fs.mkdirSync(rollbackDir, { recursive: true });
+        for (const pf of preparedFiles) {
+          fs.writeFileSync(path.join(stagingDir, pf.storedRelativePath), pf.buffer);
         }
-        this.memoryFileBuffers.set(pf.sourceFileId, pf.buffer);
+      }
+
+      // Phase 2: Commit database (creates mandatory pre-restore safety backup & executes SQLite transaction)
+      const restored = this.adapter.importBackup(envelope);
+      dbCommitted = true;
+
+      // Phase 3: Commit staged upload files into uploadsDir with per-file rollback tracking
+      if (preparedFiles.length > 0) {
+        for (let i = 0; i < preparedFiles.length; i += 1) {
+          if (options?._failFileCommitAtIndex === i) {
+            throw new Error(`Simulated file commit failure at index ${i}`);
+          }
+          const pf = preparedFiles[i];
+          if (this.adapter.mode === 'sqlite') {
+            const stagedPath = path.join(stagingDir, pf.storedRelativePath);
+            const hadOriginal = fs.existsSync(pf.resolvedPath);
+            let rollbackPath: string | undefined;
+            if (hadOriginal) {
+              rollbackPath = path.join(rollbackDir, pf.storedRelativePath);
+              fs.copyFileSync(pf.resolvedPath, rollbackPath);
+            }
+            fs.renameSync(stagedPath, pf.resolvedPath);
+            appliedFileOps.push({ targetPath: pf.resolvedPath, hadOriginal, rollbackPath });
+          }
+          this.memoryFileBuffers.set(pf.sourceFileId, pf.buffer);
+        }
+      }
+
+      this.db = restored;
+      this.lastCommittedState = structuredClone(restored);
+      return {
+        db: this.db,
+        restoredFilesCount: preparedFiles.length,
+        scope: effectiveScope,
+      };
+    } catch (err) {
+      // Atomic rollback of BOTH files and SQLite database
+      for (let i = appliedFileOps.length - 1; i >= 0; i -= 1) {
+        const op = appliedFileOps[i];
+        try {
+          if (op.hadOriginal && op.rollbackPath && fs.existsSync(op.rollbackPath)) {
+            fs.copyFileSync(op.rollbackPath, op.targetPath);
+          } else {
+            fs.rmSync(op.targetPath, { force: true });
+          }
+        } catch {
+          // Best-effort file rollback
+        }
+      }
+
+      if (dbCommitted && prevPersistedDb) {
+        try {
+          this.adapter.save(prevPersistedDb);
+        } catch {
+          // Best-effort DB rollback; original error still propagated
+        }
+      }
+
+      this.db = prevDb;
+      this.lastCommittedState = prevCommitted;
+      this.memoryFileBuffers.clear();
+      for (const [k, v] of prevMemBuffers.entries()) {
+        this.memoryFileBuffers.set(k, v);
+      }
+
+      if (err instanceof StoragePersistenceError) {
+        throw err;
+      }
+      throw new StoragePersistenceError(
+        'STORAGE_WRITE_ERROR',
+        'Ошибка согласованного восстановления базы данных и файлов смет — выполнен откат к предыдущему состоянию.',
+        err,
+      );
+    } finally {
+      if (this.adapter.mode === 'sqlite') {
+        try {
+          fs.rmSync(stagingDir, { recursive: true, force: true });
+        } catch {
+          // ignore cleanup failure
+        }
+        try {
+          fs.rmSync(rollbackDir, { recursive: true, force: true });
+        } catch {
+          // ignore cleanup failure
+        }
       }
     }
-
-    this.db = restored;
-    this.lastCommittedState = structuredClone(restored);
-    return {
-      db: this.db,
-      restoredFilesCount: preparedFiles.length,
-      scope: envelope.scope ?? (preparedFiles.length > 0 ? 'full' : 'database_only'),
-    };
   }
 
   close(): void {

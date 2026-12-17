@@ -1,4 +1,4 @@
-import DecimalLib from 'decimal.js';
+import { Decimal as DecimalLib } from 'decimal.js';
 
 /**
  * Dedicated deterministic Decimal configuration:

@@ -1,9 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import express from 'express';
-import { createServer as createViteServer } from 'vite';
-import { createApiApp } from './src/server/app.js';
-import { detectRuntimeEnvironment, StoragePersistenceError } from './src/server/storage/storageAdapter.js';
+import { createApiAppWithLifecycle } from './src/server/app.js';
+import { startProductionServer } from './src/server/prodServer.js';
+import {
+  detectRuntimeEnvironment,
+  StoragePersistenceError,
+} from './src/server/storage/storageAdapter.js';
+import type express from 'express';
 
 /**
  * Lightweight zero-dependency .env loader for local Windows/macOS/Linux runs.
@@ -63,58 +66,55 @@ function resolvePort(isProd: boolean): number {
 
 async function startServer(): Promise<void> {
   loadLocalDotEnv();
-  const runtimeEnv = detectRuntimeEnvironment();
-  const app = createApiApp({ dataDir: process.env.APP_DATA_DIR });
   const isProd =
     process.env.NODE_ENV === 'production' ||
     process.argv.includes('--prod') ||
     process.argv.includes('--production');
-  const port = resolvePort(isProd);
-  // Default to 127.0.0.1 for local standalone Windows/Linux runs; 0.0.0.0 in Cloud Preview
+
+  if (isProd) {
+    await startProductionServer();
+    return;
+  }
+
+  const runtimeEnv = detectRuntimeEnvironment();
+  const port = resolvePort(false);
   const defaultHost = runtimeEnv === 'cloud_preview' ? '0.0.0.0' : '127.0.0.1';
   const host = parseCliArg('--host') || process.env.APP_HOST || process.env.HOST || defaultHost;
 
-  let viteServer: Awaited<ReturnType<typeof createViteServer>> | null = null;
+  const { app, closeStorage } = createApiAppWithLifecycle({
+    dataDir: process.env.APP_DATA_DIR,
+    backupsDir: process.env.APP_BACKUPS_DIR,
+    runtimeEnvironment: runtimeEnv,
+  });
 
-  if (isProd) {
-    const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (req, res, next) => {
-      if (req.path.startsWith('/api/')) {
-        next();
-        return;
-      }
-      res.sendFile(path.join(distDir, 'index.html'));
-    });
-  } else {
-    viteServer = await createViteServer({
-      server: {
-        middlewareMode: true,
-        hmr: false,
-        ws: false,
-        allowedHosts: true,
-      },
-      appType: 'custom',
-    });
+  const { createServer: createViteServer } = await import('vite');
+  const viteServer = await createViteServer({
+    server: {
+      middlewareMode: true,
+      hmr: false,
+      ws: false,
+      allowedHosts: true,
+    },
+    appType: 'custom',
+  });
 
-    app.use(viteServer.middlewares);
+  app.use(viteServer.middlewares);
 
-    app.get('*', async (req, res, next) => {
-      if (req.path.startsWith('/api/')) {
-        next();
-        return;
-      }
-      try {
-        const indexPath = path.resolve(process.cwd(), 'index.html');
-        let html = fs.readFileSync(indexPath, 'utf-8');
-        html = await viteServer!.transformIndexHtml(req.originalUrl, html);
-        res.status(200).set({ 'Content-Type': 'text/html; charset=utf-8' }).end(html);
-      } catch (err) {
-        viteServer?.ssrFixStacktrace(err as Error);
-        next(err);
-      }
-    });
-  }
+  app.get('*', async (req, res, next) => {
+    if (req.path.startsWith('/api/')) {
+      next();
+      return;
+    }
+    try {
+      const indexPath = path.resolve(process.cwd(), 'index.html');
+      let html = fs.readFileSync(indexPath, 'utf-8');
+      html = await viteServer.transformIndexHtml(req.originalUrl, html);
+      res.status(200).set({ 'Content-Type': 'text/html; charset=utf-8' }).end(html);
+    } catch (err) {
+      viteServer.ssrFixStacktrace(err as Error);
+      next(err);
+    }
+  });
 
   app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
     if (err instanceof StoragePersistenceError) {
@@ -133,17 +133,14 @@ async function startServer(): Promise<void> {
 
   const httpServer = app.listen(port, host, () => {
     console.log(
-      `BuildPlan AI (P7) running at http://${host}:${port} (${isProd ? 'production' : 'development'}, env=${runtimeEnv}, storage=sqlite)`,
+      `BuildPlan AI (P7.2) running at http://${host}:${port} (development, env=${runtimeEnv}, storage=sqlite)`,
     );
   });
 
   const shutdown = () => {
     httpServer.close(() => {
-      if (viteServer) {
-        void viteServer.close().finally(() => process.exit(0));
-      } else {
-        process.exit(0);
-      }
+      closeStorage();
+      void viteServer.close().finally(() => process.exit(0));
     });
   };
 

@@ -1,0 +1,84 @@
+name: Build Windows Portable Distribution
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-portable:
+    name: Build & Verify BuildPlan AI Windows x64 Portable
+    runs-on: windows-latest
+    env:
+      PINNED_NODE_VERSION: '22.14.0'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pinned Node.js 22 (with node:sqlite)
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.PINNED_NODE_VERSION }}
+          cache: 'npm'
+
+      - name: Verify Node.js version and built-in node:sqlite
+        shell: pwsh
+        run: |
+          $ver = (node -v).Trim()
+          Write-Host "Node version: $ver"
+          if ($ver -ne "v$env:PINNED_NODE_VERSION") {
+            throw "Expected Node.js v$env:PINNED_NODE_VERSION, got $ver"
+          }
+          node -e "import('node:sqlite').then((m) => { if (!m.DatabaseSync) process.exit(1); console.log('node:sqlite OK'); })"
+
+      - name: Setup .NET 10 SDK (for BuildPlan.exe launcher)
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Install npm dependencies reproducibly
+        shell: pwsh
+        run: |
+          if (Test-Path package-lock.json) {
+            npm ci
+          } else {
+            npm install
+          }
+
+      - name: Typecheck & Lint (TypeScript + ESLint)
+        run: npm run lint
+
+      - name: Run Node/Vitest automated test suite
+        run: npm test
+
+      - name: Run C#/.NET 10 Windows Launcher unit tests
+        run: dotnet test launcher/BuildPlan.Launcher.Tests/BuildPlan.Launcher.Tests.csproj -c Release
+
+      - name: Build, smoke-test (Cyrillic + spaces), and package Windows x64 Portable ZIP
+        shell: pwsh
+        run: |
+          .\scripts\build-portable-windows.ps1 -ExpectedNodeVersion $env:PINNED_NODE_VERSION -OutputDir release
+
+      - name: Upload BuildPlan-AI-Windows-x64-Portable.zip & SHA-256 to Actions Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: BuildPlan-AI-Windows-x64-Portable
+          path: |
+            release/BuildPlan-AI-Windows-x64-Portable.zip
+            release/BuildPlan-AI-Windows-x64-Portable.zip.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release on v* tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release/BuildPlan-AI-Windows-x64-Portable.zip
+            release/BuildPlan-AI-Windows-x64-Portable.zip.sha256
