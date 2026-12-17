@@ -92,7 +92,7 @@ public sealed class ServerHostManager : IDisposable
             EnableRaisingEvents = true
         };
 
-        proc.OutputDataReceived += (_, e) =>
+        proc.OutputDataReceived += (sender, e) =>
         {
             if (!string.IsNullOrWhiteSpace(e.Data))
             {
@@ -100,7 +100,7 @@ public sealed class ServerHostManager : IDisposable
             }
         };
 
-        proc.ErrorDataReceived += (_, e) =>
+        proc.ErrorDataReceived += (sender, e) =>
         {
             if (!string.IsNullOrWhiteSpace(e.Data))
             {

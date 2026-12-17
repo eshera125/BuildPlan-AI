@@ -311,3 +311,19 @@ Commit (если создан): не создан локально (синхро
 Что НЕ проверено (критерий завершения НЕ закрыт до зелёного прогона GitHub Actions):
 - Повторный прогон `.github/workflows/windows-build.yml` на `windows-latest` (Vitest на Windows без EBUSY, `dotnet test`, `dotnet publish`, smoke-тест PowerShell и публикация `BuildPlan-AI-Windows-x64-Portable.zip`).
 ```
+
+---
+
+### 2026-12-17 — P7.2 C# Launcher CS1503 Fix (после Run ID 50139979736)
+
+```text
+Дата / ветка / агент: 2026-12-17 / main / AI Studio Build
+Фаза и задача: Устранение ошибки компиляции C# CS1503 в `launcher/Services/ServerHostManager.cs` и аудит всего C#-кода лаунчера после Run ID 50139979736 (в котором `verify-node` на Windows полностью прошёл: 65/65 тестов, lint и production-сборка)
+Что сделано:
+- `launcher/Services/ServerHostManager.cs`: в обработчиках `proc.OutputDataReceived` и `proc.ErrorDataReceived` параметр `_` заменён на `sender`, что устранило конфликт с `out _` в `_recentErrors.TryDequeue(out _)` (CS1503).
+- Аудит всего каталога `launcher/`: дополнительно убрано затенение discard `_` параметром лямбды в `launcher/TrayApplicationContext.cs` (`_uiContext.Post(state => ...)`), а также переименован параметр `_` на `sender` в `launcher/Program.cs` (`Application.ThreadException`). Проверены все `using`, nullable-аннотации, xUnit-тесты и совместимость с `net10.0-windows` и `PublishSingleFile`.
+- Компоненты Node.js, тесты Vitest, расчётное ядро и параллельный workflow CI не изменялись.
+Что НЕ проверено (критерий завершения НЕ закрыт до зелёного прогона GitHub Actions):
+- Компиляция C#, прохождение xUnit-тестов (`verify-launcher`), упаковка `BuildPlan.exe` и публикация `BuildPlan-AI-Windows-x64-Portable.zip` (`package-windows-portable`) на `windows-latest` после синхронизации с GitHub.
+```
+

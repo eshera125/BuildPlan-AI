@@ -25,7 +25,7 @@ internal static class Program
         }
 
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
-        Application.ThreadException += (_, args) =>
+        Application.ThreadException += (sender, args) =>
         {
             MessageBox.Show(
                 $"Непредвиденная ошибка интерфейса лаунчера:\n\n{args.Exception.Message}",

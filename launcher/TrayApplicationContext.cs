@@ -66,10 +66,10 @@ public sealed class TrayApplicationContext : ApplicationContext
 
         _singleInstance.StartListening(() =>
         {
-            _uiContext.Post(_ => OpenAppWindow(), null);
+            _uiContext.Post(state => OpenAppWindow(), null);
         });
 
-        _uiContext.Post(_ => _ = StartupAsync(), null);
+        _uiContext.Post(state => { _ = StartupAsync(); }, null);
     }
 
     private static Icon LoadAppIcon()
