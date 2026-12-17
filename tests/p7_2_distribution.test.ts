@@ -5,16 +5,19 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import request from 'supertest';
 import { describe, expect, it } from 'vitest';
-import { createApiApp } from '../src/server/app.js';
+import { createApiAppWithLifecycle } from '../src/server/app.js';
 import { startProductionServer } from '../src/server/prodServer.js';
 import { MvpDataStore } from '../src/server/services/mvpStore.js';
+import { SqliteMvpStorage } from '../src/server/storage/sqliteStorage.js';
 import { StoragePersistenceError } from '../src/server/storage/storageAdapter.js';
 
 describe('P7.2 — Local API Security Guard (blocks third-party web pages, preserves Cloud Preview)', () => {
   it('blocks foreign Origin, cross-site Sec-Fetch-Site, foreign Referer, and DNS-rebinding Host in local mode', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-p72-guard-'));
+    let appHandle: ReturnType<typeof createApiAppWithLifecycle> | null = null;
     try {
-      const app = createApiApp({ dataDir: dir, runtimeEnvironment: 'local' });
+      appHandle = createApiAppWithLifecycle({ dataDir: dir, runtimeEnvironment: 'local' });
+      const app = appHandle.app;
 
       const foreignOrigin = await request(app)
         .get('/api/v1/mvp/bootstrap')
@@ -55,21 +58,24 @@ describe('P7.2 — Local API Security Guard (blocks third-party web pages, prese
       expect(sameOrigin.headers['access-control-allow-origin']).toBe('http://127.0.0.1:3000');
       expect(sameOrigin.headers['x-content-type-options']).toBe('nosniff');
     } finally {
+      appHandle?.closeStorage();
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 
   it('allows proxy hosts in cloud_preview mode so Google AI Studio Preview stays functional', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-p72-preview-'));
+    let appHandle: ReturnType<typeof createApiAppWithLifecycle> | null = null;
     try {
-      const app = createApiApp({ dataDir: dir, runtimeEnvironment: 'cloud_preview' });
-      const res = await request(app)
+      appHandle = createApiAppWithLifecycle({ dataDir: dir, runtimeEnvironment: 'cloud_preview' });
+      const res = await request(appHandle.app)
         .get('/api/v1/health')
         .set('Host', 'ais-dev-preview.run.app')
         .set('Origin', 'https://ais-dev-preview.run.app');
       expect(res.status).toBe(200);
       expect(res.body.status).toBe('ok');
     } finally {
+      appHandle?.closeStorage();
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -79,8 +85,9 @@ describe('P7.2 — Server Identity Verification & Standalone Production Server',
   it('returns launcher instanceId on /health and guards /internal/shutdown with instance token', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-p72-ident-'));
     let shutdownTriggered = false;
+    let appHandle: ReturnType<typeof createApiAppWithLifecycle> | null = null;
     try {
-      const app = createApiApp({
+      appHandle = createApiAppWithLifecycle({
         dataDir: dir,
         runtimeEnvironment: 'local',
         instanceId: 'tok_test_identity_999',
@@ -88,6 +95,7 @@ describe('P7.2 — Server Identity Verification & Standalone Production Server',
           shutdownTriggered = true;
         },
       });
+      const app = appHandle.app;
 
       const health = await request(app).get('/api/v1/health');
       expect(health.status).toBe(200);
@@ -108,6 +116,7 @@ describe('P7.2 — Server Identity Verification & Standalone Production Server',
       await new Promise((r) => setTimeout(r, 80));
       expect(shutdownTriggered).toBe(true);
     } finally {
+      appHandle?.closeStorage();
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -194,29 +203,30 @@ describe('P7.2 — Server Identity Verification & Standalone Production Server',
 describe('P7.2 Section 8 — Strict Full Backup, Atomic DB+File Rollback & Large Multipart Restore (>32 MB)', () => {
   it('refuses to silently omit missing source files during full backup (while allowing database_only)', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-p72-missing-file-'));
+    let store1: MvpDataStore | null = null;
+    let store2: MvpDataStore | null = null;
     try {
-      const store1 = new MvpDataStore(dir);
+      store1 = new MvpDataStore(dir);
       const projectId = store1.getState().projects[0].id;
       const xlsx = Buffer.from('SYNTHETIC_ESTIMATE_XLSX_BYTES_P72');
       const sha = crypto.createHash('sha256').update(xlsx).digest('hex');
       const sf = store1.saveImmutableSourceFile(projectId, 'Смета_объекта.xlsx', xlsx, sha, ['Смета']);
       store1.close();
+      store1 = null;
 
       // Simulate missing file on disk inside uploads/
       fs.rmSync(path.join(dir, 'uploads', sf.storedRelativePath), { force: true });
 
-      const store2 = new MvpDataStore(dir);
-      try {
-        expect(() => store2.exportBackup({ scope: 'full' })).toThrow(StoragePersistenceError);
-        expect(() => store2.exportBackup({ scope: 'full' })).toThrow(/отсутствуют исходные файлы/i);
+      store2 = new MvpDataStore(dir);
+      expect(() => store2!.exportBackup({ scope: 'full' })).toThrow(StoragePersistenceError);
+      expect(() => store2!.exportBackup({ scope: 'full' })).toThrow(/отсутствуют исходные файлы/i);
 
-        // Explicit database_only backup still works cleanly
-        const dbOnly = store2.exportBackup({ scope: 'database_only' });
-        expect(dbOnly.scope).toBe('database_only');
-      } finally {
-        store2.close();
-      }
+      // Explicit database_only backup still works cleanly
+      const dbOnly = store2.exportBackup({ scope: 'database_only' });
+      expect(dbOnly.scope).toBe('database_only');
     } finally {
+      store2?.close();
+      store1?.close();
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -224,9 +234,12 @@ describe('P7.2 Section 8 — Strict Full Backup, Atomic DB+File Rollback & Large
   it('rolls back BOTH SQLite database and uploaded files atomically if file commit fails mid-restore', async () => {
     const dirSrc = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-p72-atomic-src-'));
     const dirDst = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-p72-atomic-dst-'));
+    let srcStore: MvpDataStore | null = null;
+    let dstStore: MvpDataStore | null = null;
+    let reopened: MvpDataStore | null = null;
     try {
       // Prepare full archive with 2 uploaded files and a distinct project name
-      const srcStore = new MvpDataStore(dirSrc);
+      srcStore = new MvpDataStore(dirSrc);
       const srcProj = srcStore.getState().projects[0];
       srcProj.name = 'ПРОЕКТ ИЗ АРХИВА';
       srcStore.persist();
@@ -248,9 +261,10 @@ describe('P7.2 Section 8 — Strict Full Backup, Atomic DB+File Rollback & Large
       );
       const archive = srcStore.exportBackup({ scope: 'full' });
       srcStore.close();
+      srcStore = null;
 
       // Prepare destination store with its own original project and original file
-      const dstStore = new MvpDataStore(dirDst);
+      dstStore = new MvpDataStore(dirDst);
       const dstProj = dstStore.getState().projects[0];
       dstProj.name = 'ИСХОДНЫЙ ПРОЕКТ ПОЛЬЗОВАТЕЛЯ';
       dstStore.persist();
@@ -265,29 +279,29 @@ describe('P7.2 Section 8 — Strict Full Backup, Atomic DB+File Rollback & Large
 
       // Inject failure during file commit #1 (after file #0 was moved and SQLite was committed)
       expect(() =>
-        dstStore.importBackupWithStats(archive, { _failFileCommitAtIndex: 1 }),
+        dstStore!.importBackupWithStats(archive, { _failFileCommitAtIndex: 1 }),
       ).toThrow(StoragePersistenceError);
 
       // Verify in-memory AND persisted SQLite were BOTH rolled back!
       expect(dstStore.getState().projects[0].name).toBe('ИСХОДНЫЙ ПРОЕКТ ПОЛЬЗОВАТЕЛЯ');
       dstStore.close();
+      dstStore = null;
 
-      const reopened = new MvpDataStore(dirDst);
-      try {
-        expect(reopened.getState().projects[0].name).toBe('ИСХОДНЫЙ ПРОЕКТ ПОЛЬЗОВАТЕЛЯ');
-        expect(fs.existsSync(path.join(dirDst, 'uploads', origSf.storedRelativePath))).toBe(true);
-        // Partial files from failed restore must have been rolled back!
-        expect(fs.existsSync(path.join(dirDst, 'uploads', sf1.storedRelativePath))).toBe(false);
-        expect(fs.existsSync(path.join(dirDst, 'uploads', sf2.storedRelativePath))).toBe(false);
-        // No staging/rollback temp directories left behind
-        const leftTmp = fs
-          .readdirSync(path.join(dirDst, 'uploads'))
-          .filter((n) => n.startsWith('.restore_'));
-        expect(leftTmp).toHaveLength(0);
-      } finally {
-        reopened.close();
-      }
+      reopened = new MvpDataStore(dirDst);
+      expect(reopened.getState().projects[0].name).toBe('ИСХОДНЫЙ ПРОЕКТ ПОЛЬЗОВАТЕЛЯ');
+      expect(fs.existsSync(path.join(dirDst, 'uploads', origSf.storedRelativePath))).toBe(true);
+      // Partial files from failed restore must have been rolled back!
+      expect(fs.existsSync(path.join(dirDst, 'uploads', sf1.storedRelativePath))).toBe(false);
+      expect(fs.existsSync(path.join(dirDst, 'uploads', sf2.storedRelativePath))).toBe(false);
+      // No staging/rollback temp directories left behind
+      const leftTmp = fs
+        .readdirSync(path.join(dirDst, 'uploads'))
+        .filter((n) => n.startsWith('.restore_'));
+      expect(leftTmp).toHaveLength(0);
     } finally {
+      reopened?.close();
+      dstStore?.close();
+      srcStore?.close();
       fs.rmSync(dirSrc, { recursive: true, force: true });
       fs.rmSync(dirDst, { recursive: true, force: true });
     }
@@ -297,9 +311,13 @@ describe('P7.2 Section 8 — Strict Full Backup, Atomic DB+File Rollback & Large
     const dirA = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-p72-large-a-'));
     const dirB = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-p72-large-b-'));
     const dirC = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-p72-large-c-'));
+    let storeA: MvpDataStore | null = null;
+    let appBHandle: ReturnType<typeof createApiAppWithLifecycle> | null = null;
+    let storeB: MvpDataStore | null = null;
+    let appCHandle: ReturnType<typeof createApiAppWithLifecycle> | null = null;
     try {
       // Build a valid full backup whose JSON size exceeds 34 MB (above the 32 MB express.json limit!)
-      const storeA = new MvpDataStore(dirA);
+      storeA = new MvpDataStore(dirA);
       storeA.getState().projects[0].name = 'КРУПНЫЙ ОБЪЕКТ > 32 МБ';
       storeA.persist();
 
@@ -315,43 +333,99 @@ describe('P7.2 Section 8 — Strict Full Backup, Atomic DB+File Rollback & Large
       );
       const envelope = storeA.exportBackup({ scope: 'full' });
       storeA.close();
+      storeA = null;
 
       const jsonBuf = Buffer.from(JSON.stringify(envelope), 'utf-8');
       expect(jsonBuf.length).toBeGreaterThan(33 * 1024 * 1024);
 
       // 1. Multipart upload of >33 MB JSON succeeds cleanly!
-      const appB = createApiApp({ dataDir: dirB, runtimeEnvironment: 'local' });
-      const resB = await request(appB)
+      appBHandle = createApiAppWithLifecycle({ dataDir: dirB, runtimeEnvironment: 'local' });
+      const resB = await request(appBHandle.app)
         .post('/api/v1/mvp/storage/restore')
         .attach('file', jsonBuf, 'large_backup.json');
       expect(resB.status).toBe(200);
       expect(resB.body.status).toBe('restored');
       expect(resB.body.restoredFilesCount).toBe(1);
+      appBHandle.closeStorage();
+      appBHandle = null;
 
-      const storeB = new MvpDataStore(dirB);
-      try {
-        expect(storeB.getState().projects[0].name).toBe('КРУПНЫЙ ОБЪЕКТ > 32 МБ');
-        const restoredBuf = storeB.readSourceFileBuffer(sf.id);
-        expect(restoredBuf).not.toBeNull();
-        expect(crypto.createHash('sha256').update(restoredBuf!).digest('hex')).toBe(largeSha);
-      } finally {
-        storeB.close();
-      }
+      storeB = new MvpDataStore(dirB);
+      expect(storeB.getState().projects[0].name).toBe('КРУПНЫЙ ОБЪЕКТ > 32 МБ');
+      const restoredBuf = storeB.readSourceFileBuffer(sf.id);
+      expect(restoredBuf).not.toBeNull();
+      expect(crypto.createHash('sha256').update(restoredBuf!).digest('hex')).toBe(largeSha);
+      storeB.close();
+      storeB = null;
 
       // 2. Gzipped backup upload also succeeds cleanly!
       const gzBuf = zlib.gzipSync(jsonBuf);
-      const appC = createApiApp({ dataDir: dirC, runtimeEnvironment: 'local' });
-      const resC = await request(appC)
+      appCHandle = createApiAppWithLifecycle({ dataDir: dirC, runtimeEnvironment: 'local' });
+      const resC = await request(appCHandle.app)
         .post('/api/v1/mvp/storage/restore')
         .attach('file', gzBuf, 'large_backup.json.gz');
       expect(resC.status).toBe(200);
       expect(resC.body.restoredFilesCount).toBe(1);
     } finally {
+      appCHandle?.closeStorage();
+      storeB?.close();
+      appBHandle?.closeStorage();
+      storeA?.close();
       fs.rmSync(dirA, { recursive: true, force: true });
       fs.rmSync(dirB, { recursive: true, force: true });
       fs.rmSync(dirC, { recursive: true, force: true });
     }
   }, 30_000);
+
+  it('releases SQLite file handles cleanly across create, close, reopen, close, and strict directory removal (Windows EBUSY regression)', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-sqlite-lifecycle-'));
+    let app1: ReturnType<typeof createApiAppWithLifecycle> | null = null;
+    let app2: ReturnType<typeof createApiAppWithLifecycle> | null = null;
+    let directSqlite: SqliteMvpStorage | null = null;
+
+    try {
+      // 1. Create SQLite DB via Express app and persist a new project
+      app1 = createApiAppWithLifecycle({ dataDir: dir, runtimeEnvironment: 'local' });
+      const created = await request(app1.app).post('/api/v1/mvp/projects').send({
+        name: 'Проверка закрытия SQLite',
+        code: 'LOCK-01',
+        plannedStartDate: '2027-06-01',
+      });
+      expect(created.status).toBe(201);
+      const projectId = created.body.project.id as string;
+
+      // Close first connection (idempotent close must also succeed)
+      app1.closeStorage();
+      app1.closeStorage();
+      app1 = null;
+
+      // 2. Reopen via a second Express app instance and verify persisted project
+      app2 = createApiAppWithLifecycle({ dataDir: dir, runtimeEnvironment: 'local' });
+      const boot = await request(app2.app).get('/api/v1/mvp/bootstrap');
+      expect(boot.status).toBe(200);
+      expect(boot.body.projects.some((p: { id: string }) => p.id === projectId)).toBe(true);
+      app2.closeStorage();
+      app2 = null;
+
+      // 3. Reopen directly via SqliteMvpStorage, read, and close cleanly
+      directSqlite = new SqliteMvpStorage(dir);
+      const state = directSqlite.load();
+      expect(state?.projects.some((p) => p.id === projectId)).toBe(true);
+      directSqlite.close();
+      directSqlite = null;
+
+      // 4. Delete the temporary directory strictly (force: false) — on Windows this throws EBUSY if any handle leaks!
+      expect(fs.existsSync(path.join(dir, 'buildplan.sqlite'))).toBe(true);
+      fs.rmSync(dir, { recursive: true, force: false });
+      expect(fs.existsSync(dir)).toBe(false);
+    } finally {
+      directSqlite?.close();
+      app2?.closeStorage();
+      app1?.closeStorage();
+      if (fs.existsSync(dir)) {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
 });
 
 describe('P7.2 — Windows Launcher & GitHub Actions Distribution Manifests', () => {
@@ -388,6 +462,10 @@ describe('P7.2 — Windows Launcher & GitHub Actions Distribution Manifests', ()
     expect(workflow).toContain("'v*'");
     expect(workflow).toContain('concurrency:');
     expect(workflow).toContain('cancel-in-progress:');
+    expect(workflow).toContain('verify-node:');
+    expect(workflow).toContain('verify-launcher:');
+    expect(workflow).toContain('package-windows-portable:');
+    expect(workflow).toContain('needs: [verify-node, verify-launcher]');
     expect(workflow).toContain('windows-latest');
     expect(workflow).toContain('node:sqlite');
     expect(workflow).toContain('npm ci');

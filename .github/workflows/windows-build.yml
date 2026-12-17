@@ -15,12 +15,13 @@ concurrency:
 permissions:
   contents: write
 
+env:
+  PINNED_NODE_VERSION: '22.14.0'
+
 jobs:
-  build-windows-portable:
-    name: Build & Verify BuildPlan AI Windows x64 Portable
+  verify-node:
+    name: Verify Node.js, Lint, Tests & Production Build
     runs-on: windows-latest
-    env:
-      PINNED_NODE_VERSION: '22.14.0'
 
     steps:
       - name: Checkout repository
@@ -46,25 +47,6 @@ jobs:
           node --no-warnings -e "import('node:sqlite').then((m) => { if (!m.DatabaseSync) process.exit(1); console.log('node:sqlite OK'); })"
           if ($LASTEXITCODE -ne 0) {
             throw "Node.js runtime failed node:sqlite verification."
-          }
-
-      - name: Setup .NET 10 SDK (for BuildPlan.exe launcher)
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '10.0.x'
-
-      - name: Verify .NET 10 SDK selection via global.json
-        shell: pwsh
-        run: |
-          if (-not (Test-Path global.json)) {
-            throw "global.json is missing at repository root."
-          }
-          Write-Host "Installed .NET SDKs:"
-          dotnet --list-sdks
-          $dotnetVer = (dotnet --version).Trim()
-          Write-Host "Selected .NET SDK version: $dotnetVer"
-          if (-not $dotnetVer.StartsWith('10.0.')) {
-            throw "Expected .NET 10.0.x SDK (pinned by global.json), got $dotnetVer"
           }
 
       - name: Install npm dependencies reproducibly (npm ci)
@@ -98,11 +80,111 @@ jobs:
           npm test
           if ($LASTEXITCODE -ne 0) { throw "npm test failed." }
 
+      - name: Verify production client & standalone server build
+        shell: pwsh
+        run: |
+          npm run build:prod
+          if ($LASTEXITCODE -ne 0) { throw "npm run build:prod failed." }
+
+  verify-launcher:
+    name: Verify C#/.NET 10 Windows Launcher & Unit Tests
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10 SDK (for BuildPlan.exe launcher)
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Verify .NET 10 SDK selection via global.json
+        shell: pwsh
+        run: |
+          if (-not (Test-Path global.json)) {
+            throw "global.json is missing at repository root."
+          }
+          Write-Host "Installed .NET SDKs:"
+          dotnet --list-sdks
+          $dotnetVer = (dotnet --version).Trim()
+          Write-Host "Selected .NET SDK version: $dotnetVer"
+          if (-not $dotnetVer.StartsWith('10.0.')) {
+            throw "Expected .NET 10.0.x SDK (pinned by global.json), got $dotnetVer"
+          }
+
       - name: Run C#/.NET 10 Windows Launcher unit tests
         shell: pwsh
         run: |
           dotnet test launcher/BuildPlan.Launcher.Tests/BuildPlan.Launcher.Tests.csproj -c Release
           if ($LASTEXITCODE -ne 0) { throw "dotnet test failed." }
+
+      - name: Verify C#/.NET 10 Launcher Release compilation
+        shell: pwsh
+        run: |
+          dotnet build launcher/BuildPlan.Launcher.csproj -c Release
+          if ($LASTEXITCODE -ne 0) { throw "dotnet build failed." }
+
+  package-windows-portable:
+    name: Package & Smoke-Test BuildPlan AI Windows x64 Portable
+    needs: [verify-node, verify-launcher]
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pinned Node.js 22 (with node:sqlite)
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.PINNED_NODE_VERSION }}
+          cache: 'npm'
+
+      - name: Verify Node.js 22 runtime and built-in node:sqlite
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = (node -v).Trim()
+          if ($ver -ne "v$env:PINNED_NODE_VERSION") {
+            throw "Expected Node.js v$env:PINNED_NODE_VERSION, got $ver"
+          }
+          node --no-warnings -e "import('node:sqlite').then((m) => { if (!m.DatabaseSync) process.exit(1); console.log('node:sqlite OK'); })"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Node.js runtime failed node:sqlite verification."
+          }
+
+      - name: Setup .NET 10 SDK (for BuildPlan.exe launcher)
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Verify .NET 10 SDK selection via global.json
+        shell: pwsh
+        run: |
+          if (-not (Test-Path global.json)) {
+            throw "global.json is missing at repository root."
+          }
+          $dotnetVer = (dotnet --version).Trim()
+          Write-Host "Selected .NET SDK version: $dotnetVer"
+          if (-not $dotnetVer.StartsWith('10.0.')) {
+            throw "Expected .NET 10.0.x SDK (pinned by global.json), got $dotnetVer"
+          }
+
+      - name: Install npm dependencies reproducibly (npm ci)
+        shell: pwsh
+        run: |
+          npm ci --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) {
+            throw "npm ci failed."
+          }
+
+      - name: Verify Windows x64 native platform dependencies
+        shell: pwsh
+        run: |
+          node scripts/verify-platform-deps.mjs
+          if ($LASTEXITCODE -ne 0) {
+            throw "Windows x64 native platform dependency pre-flight check failed."
+          }
 
       - name: Build, smoke-test (Cyrillic + spaces), and package Windows x64 Portable ZIP
         shell: pwsh

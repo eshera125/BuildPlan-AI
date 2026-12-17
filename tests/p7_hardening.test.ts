@@ -166,8 +166,9 @@ describe('P7 Stage 1 — Reproducing Critical Financial Defects', () => {
 
   it('F2 & F3: Preserves standalone contractor-supplied material lines & marks combined contractor material cost missing', () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-p7-f2-'));
+    let store: MvpDataStore | null = null;
     try {
-      const store = new MvpDataStore(tmpDir);
+      store = new MvpDataStore(tmpDir);
       const lines: EstimateLine[] = [
         makeLine({
           id: 'l_work',
@@ -260,6 +261,7 @@ describe('P7 Stage 1 — Reproducing Critical Financial Defects', () => {
       expect(combinedOp).toBeDefined();
       expect(combinedOp.internalMaterialPurchaseCost).toBeNull();
     } finally {
+      store?.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
@@ -470,8 +472,9 @@ describe('P7 Stage 1 — Reproducing Critical Financial Defects', () => {
 describe('P7 Stage 2 — Reproducing Scheduling & Multi-Front Defects', () => {
   it('S-P7-1: Auto-creates per-front technological dependencies when same work types exist on multiple fronts', () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-p7-s1-'));
+    let store: MvpDataStore | null = null;
     try {
-      const store = new MvpDataStore(tmpDir);
+      store = new MvpDataStore(tmpDir);
       const lines: EstimateLine[] = [
         makeLine({ id: 'p1', front: 'Секция 1', workTypeCode: 'OTD-PLASTER-MECH', description: 'Штукатурка С1' }),
         makeLine({ id: 'c1', front: 'Секция 1', workTypeCode: 'OTD-PUTTY-PAINT', description: 'Окраска С1' }),
@@ -509,6 +512,7 @@ describe('P7 Stage 2 — Reproducing Scheduling & Multi-Front Defects', () => {
         expect(pred.frontId).toBe(succ.frontId);
       }
     } finally {
+      store?.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
@@ -553,12 +557,15 @@ describe('P7 Stage 2 — Reproducing Scheduling & Multi-Front Defects', () => {
 
 describe('P7 Stage 3 — Transactional SQLite Storage, Migration, Backup/Restore, Immutability & Ownership', () => {
   it('Persists projects/scenarios into SQLite, survives restart, and supports verified backup/restore', async () => {
-    const { createApiApp } = await import('../src/server/app.js');
+    const { createApiAppWithLifecycle } = await import('../src/server/app.js');
     const request = (await import('supertest')).default;
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-p7-sqlite-'));
 
+    let app1Handle: ReturnType<typeof createApiAppWithLifecycle> | null = null;
+    let app2Handle: ReturnType<typeof createApiAppWithLifecycle> | null = null;
     try {
-      const app1 = createApiApp({ dataDir: tmpDir });
+      app1Handle = createApiAppWithLifecycle({ dataDir: tmpDir });
+      const app1 = app1Handle.app;
       const health = await request(app1).get('/api/v1/health');
       expect(health.status).toBe(200);
       expect(health.body.storageMode).toBe('sqlite');
@@ -581,9 +588,14 @@ describe('P7 Stage 3 — Transactional SQLite Storage, Migration, Backup/Restore
       expect(backupRes.body.scope).toBe('full');
       expect(backupRes.body.sha256).toHaveLength(64);
 
+      // Close first handle before reopening on the same directory
+      app1Handle.closeStorage();
+      app1Handle = null;
+
       // Reopen a brand-new app instance on the same directory -> must read from buildplan.sqlite!
       expect(fs.existsSync(path.join(tmpDir, 'buildplan.sqlite'))).toBe(true);
-      const app2 = createApiApp({ dataDir: tmpDir });
+      app2Handle = createApiAppWithLifecycle({ dataDir: tmpDir });
+      const app2 = app2Handle.app;
       const boot2 = await request(app2).get('/api/v1/mvp/bootstrap');
       expect(boot2.status).toBe(200);
       expect(boot2.body.storageMode).toBe('sqlite');
@@ -598,29 +610,38 @@ describe('P7 Stage 3 — Transactional SQLite Storage, Migration, Backup/Restore
 
       // Valid backup restores cleanly into a fresh directory
       const tmpDir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-p7-restore-'));
+      let app3Handle: ReturnType<typeof createApiAppWithLifecycle> | null = null;
       try {
-        const app3 = createApiApp({ dataDir: tmpDir2 });
+        app3Handle = createApiAppWithLifecycle({ dataDir: tmpDir2 });
+        const app3 = app3Handle.app;
         const okRestore = await request(app3).post('/api/v1/mvp/storage/restore').send(backupRes.body);
         expect(okRestore.status).toBe(200);
         expect(okRestore.body.status).toBe('restored');
         const boot3 = await request(app3).get('/api/v1/mvp/bootstrap');
         expect(boot3.body.projects.some((p: { id: string }) => p.id === projectId)).toBe(true);
       } finally {
+        app3Handle?.closeStorage();
         fs.rmSync(tmpDir2, { recursive: true, force: true });
       }
     } finally {
+      app2Handle?.closeStorage();
+      app1Handle?.closeStorage();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 
   it('Auto-migrates legacy mvp_state.json into SQLite while saving a pre-migration backup', () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-p7-mig-'));
+    const seedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-seed-'));
+    let tempSeed: MvpDataStore | null = null;
+    let migratedStore: MvpDataStore | null = null;
     try {
       // Seed a legacy mvp_state.json
-      const tempSeed = new MvpDataStore(fs.mkdtempSync(path.join(os.tmpdir(), 'bp-seed-')));
+      tempSeed = new MvpDataStore(seedDir);
       const legacyData = structuredClone(tempSeed.getState());
       legacyData.projects[0].name = 'Мигрированный объект из JSON';
       tempSeed.close();
+      tempSeed = null;
 
       fs.writeFileSync(
         path.join(tmpDir, 'mvp_state.json'),
@@ -629,49 +650,55 @@ describe('P7 Stage 3 — Transactional SQLite Storage, Migration, Backup/Restore
       );
 
       // Opening MvpDataStore on tmpDir must migrate mvp_state.json -> buildplan.sqlite
-      const migratedStore = new MvpDataStore(tmpDir);
+      migratedStore = new MvpDataStore(tmpDir);
       expect(migratedStore.getStorageMode()).toBe('sqlite');
       expect(migratedStore.getState().projects[0].name).toBe('Мигрированный объект из JSON');
       expect(fs.existsSync(path.join(tmpDir, 'buildplan.sqlite'))).toBe(true);
       const backupFiles = fs.readdirSync(path.join(tmpDir, 'backups'));
       expect(backupFiles.some((f) => f.includes('pre_sqlite_migration'))).toBe(true);
-      migratedStore.close();
     } finally {
+      tempSeed?.close();
+      migratedStore?.close();
+      fs.rmSync(seedDir, { recursive: true, force: true });
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 
   it('Never silently falls back to memory on write failure: returns HTTP 500 and rolls back state', async () => {
-    const { createApiApp } = await import('../src/server/app.js');
+    const { createApiAppWithLifecycle } = await import('../src/server/app.js');
     const { MemoryMvpStorage } = await import('../src/server/storage/memoryStorage.js');
     const request = (await import('supertest')).default;
 
     const adapter = new MemoryMvpStorage();
-    const app = createApiApp({ storageAdapter: adapter });
+    const { app, closeStorage } = createApiAppWithLifecycle({ storageAdapter: adapter });
+    try {
+      const before = await request(app).get('/api/v1/mvp/projects');
+      const initialCount = before.body.projects.length;
 
-    const before = await request(app).get('/api/v1/mvp/projects');
-    const initialCount = before.body.projects.length;
+      // Arm simulated write error
+      adapter.setFailNextWrite(true);
+      const failedCreate = await request(app).post('/api/v1/mvp/projects').send({
+        name: 'Не должен сохраниться',
+        plannedStartDate: '2027-05-01',
+      });
+      expect(failedCreate.status).toBe(500);
+      expect(failedCreate.body.code).toBe('STORAGE_WRITE_ERROR');
 
-    // Arm simulated write error
-    adapter.setFailNextWrite(true);
-    const failedCreate = await request(app).post('/api/v1/mvp/projects').send({
-      name: 'Не должен сохраниться',
-      plannedStartDate: '2027-05-01',
-    });
-    expect(failedCreate.status).toBe(500);
-    expect(failedCreate.body.code).toBe('STORAGE_WRITE_ERROR');
-
-    // Verify in-memory state was rolled back!
-    const after = await request(app).get('/api/v1/mvp/projects');
-    expect(after.body.projects.length).toBe(initialCount);
+      // Verify in-memory state was rolled back!
+      const after = await request(app).get('/api/v1/mvp/projects');
+      expect(after.body.projects.length).toBe(initialCount);
+    } finally {
+      closeStorage();
+    }
   });
 
   it('Enforces immutability (frozen/baseline scenarios) and rejects cross-project ownership violations', async () => {
-    const { createApiApp } = await import('../src/server/app.js');
+    const { createApiAppWithLifecycle } = await import('../src/server/app.js');
     const { MemoryMvpStorage } = await import('../src/server/storage/memoryStorage.js');
     const request = (await import('supertest')).default;
 
-    const app = createApiApp({ storageAdapter: new MemoryMvpStorage() });
+    const { app, closeStorage } = createApiAppWithLifecycle({ storageAdapter: new MemoryMvpStorage() });
+    try {
     const boot = await request(app).get('/api/v1/mvp/bootstrap');
     const proj1Id = boot.body.projects[0].id as string;
     const ws1 = await request(app).get(`/api/v1/mvp/projects/${proj1Id}/workspace`);
@@ -723,11 +750,14 @@ describe('P7 Stage 3 — Transactional SQLite Storage, Migration, Backup/Restore
     expect(badPatch.status).toBe(422);
     expect(badPatch.body.code).toBe('OWNERSHIP_VIOLATION');
 
-    const badClone = await request(app)
-      .post(`/api/v1/mvp/projects/${proj2Id}/scenarios`)
-      .send({ cloneFromScenarioId: baselineScenarioId });
-    expect(badClone.status).toBe(422);
-    expect(badClone.body.code).toBe('OWNERSHIP_VIOLATION');
+      const badClone = await request(app)
+        .post(`/api/v1/mvp/projects/${proj2Id}/scenarios`)
+        .send({ cloneFromScenarioId: baselineScenarioId });
+      expect(badClone.status).toBe(422);
+      expect(badClone.body.code).toBe('OWNERSHIP_VIOLATION');
+    } finally {
+      closeStorage();
+    }
   });
 });
 
@@ -902,13 +932,15 @@ describe('P7 Stage 4 — OpenRouter Batching, Structure Suggestion & Catalog Lea
   });
 
   it('Learns user-confirmed mappings into SQLite catalog so future estimates match offline', async () => {
-    const { createApiApp } = await import('../src/server/app.js');
+    const { createApiAppWithLifecycle } = await import('../src/server/app.js');
     const { matchLinesLocallyWithCatalog } = await import('../src/server/ai/openRouterAdapter.js');
     const request = (await import('supertest')).default;
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-p7-learn-'));
 
+    let appHandle: ReturnType<typeof createApiAppWithLifecycle> | null = null;
     try {
-      const app = createApiApp({ dataDir: tmpDir });
+      appHandle = createApiAppWithLifecycle({ dataDir: tmpDir });
+      const app = appHandle.app;
       const learnRes = await request(app)
         .post('/api/v1/mvp/catalog/learn-mappings')
         .send({
@@ -960,6 +992,7 @@ describe('P7 Stage 4 — OpenRouter Batching, Structure Suggestion & Catalog Lea
       expect(offline.items[0].proposedPieceRate).toBe('850');
       expect(offline.items[0].confirmationStatus).toBe('confirmed');
     } finally {
+      appHandle?.closeStorage();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });

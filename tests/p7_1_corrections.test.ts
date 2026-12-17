@@ -17,7 +17,7 @@ import {
   matchLinesLocallyWithCatalog,
   type OpenRouterTransport,
 } from '../src/server/ai/openRouterAdapter.js';
-import { createApiApp } from '../src/server/app.js';
+import { createApiAppWithLifecycle } from '../src/server/app.js';
 import { calculateMvpScenario } from '../src/server/calculation/mvpEngine.js';
 import { generateOperationsFromEstimatePure } from '../src/server/calculation/operationGenerator.js';
 import {
@@ -412,8 +412,10 @@ describe('P7.1 Regression — 3. Explorer passes EstimateVersion and separates p
 
   it('POST /api/v1/mvp/scenarios/:id/explore enforces EstimateVersion audit and does not mark unallocated scenario confirmed feasible', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-p71-explore-'));
+    let appHandle: ReturnType<typeof createApiAppWithLifecycle> | null = null;
     try {
-      const app = createApiApp({ dataDir: tmpDir });
+      appHandle = createApiAppWithLifecycle({ dataDir: tmpDir });
+      const app = appHandle.app;
       const boot = await request(app).get('/api/v1/mvp/bootstrap');
       const projectId = boot.body.projects[0].id as string;
       const ws = await request(app).get(`/api/v1/mvp/projects/${projectId}/workspace`);
@@ -447,6 +449,7 @@ describe('P7.1 Regression — 3. Explorer passes EstimateVersion and separates p
         ),
       ).toBe(true);
     } finally {
+      appHandle?.closeStorage();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
@@ -602,8 +605,10 @@ describe('P7.1 Regression — 4. No unrelated pools[0] fallback & strict unit co
 describe('P7.1 Regression — 5. Hybrid matching & reviewable catalog learning', () => {
   it('POST /catalog/learn-mappings refuses to store unconfirmed AI proposals as confirmed, and saves explicitly confirmed edited items', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-p71-learn-'));
+    let appHandle: ReturnType<typeof createApiAppWithLifecycle> | null = null;
     try {
-      const app = createApiApp({ dataDir: tmpDir });
+      appHandle = createApiAppWithLifecycle({ dataDir: tmpDir });
+      const app = appHandle.app;
 
       // Attempt to learn without confirmedByUser: true -> MUST NOT become source: 'confirmed'
       const unconfirmedRes = await request(app)
@@ -646,14 +651,16 @@ describe('P7.1 Regression — 5. Hybrid matching & reviewable catalog learning',
       expect(confirmedRes.body.summary.addedNorms).toBe(1);
       expect(confirmedRes.body.summary.addedRates).toBe(1);
     } finally {
+      appHandle?.closeStorage();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 
   it('classifyLinesHybrid keeps confirmed local matches offline and sends ONLY unknown/ambiguous lines to OpenRouter as unconfirmed proposals', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-p71-hybrid-'));
+    let store: MvpDataStore | null = null;
     try {
-      const store = new MvpDataStore(tmpDir);
+      store = new MvpDataStore(tmpDir);
       const catalog = store.getState().catalog;
       const knownLine = store.getState().estimateVersions[0].lines.find(
         (l) => l.rowType === 'work' && l.workTypeCode === 'EOM-CABLE-SMALL',
@@ -727,6 +734,7 @@ describe('P7.1 Regression — 5. Hybrid matching & reviewable catalog learning',
       expect(unknownOut.confirmationStatus).toBe('unconfirmed_proposal');
       expect(unknownOut.needsReview).toBe(true);
     } finally {
+      store?.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
@@ -808,8 +816,12 @@ describe('P7.1 Regression — 7. Full backup/restore with uploads, mandatory pre
   it('full backup embeds uploaded .xlsx files and restores exact bytes + SHA-256 into a clean directory', async () => {
     const dirA = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-p71-bkp-a-'));
     const dirB = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-p71-bkp-b-'));
+    let appAHandle: ReturnType<typeof createApiAppWithLifecycle> | null = null;
+    let appBHandle: ReturnType<typeof createApiAppWithLifecycle> | null = null;
+    let storeB: MvpDataStore | null = null;
     try {
-      const appA = createApiApp({ dataDir: dirA });
+      appAHandle = createApiAppWithLifecycle({ dataDir: dirA });
+      const appA = appAHandle.app;
       const boot = await request(appA).get('/api/v1/mvp/bootstrap');
       const projectId = boot.body.projects[0].id as string;
 
@@ -838,19 +850,27 @@ describe('P7.1 Regression — 7. Full backup/restore with uploads, mandatory pre
       expect(bkpRes.body.embeddedFiles.length).toBeGreaterThanOrEqual(1);
 
       // Restore into brand new dirB
-      const appB = createApiApp({ dataDir: dirB });
+      appBHandle = createApiAppWithLifecycle({ dataDir: dirB });
+      const appB = appBHandle.app;
       const restoreRes = await request(appB)
         .post('/api/v1/mvp/storage/restore')
         .send(bkpRes.body);
       expect(restoreRes.status).toBe(200);
       expect(restoreRes.body.restoredFilesCount).toBeGreaterThanOrEqual(1);
 
+      // Close appB before opening a fresh MvpDataStore on dirB
+      appBHandle.closeStorage();
+      appBHandle = null;
+
       // Verify restored source file buffer directly via MvpDataStore on dirB!
-      const storeB = new MvpDataStore(dirB);
+      storeB = new MvpDataStore(dirB);
       const restoredBuf = storeB.readSourceFileBuffer(sourceFileId);
       expect(restoredBuf).not.toBeNull();
       expect(crypto.createHash('sha256').update(restoredBuf!).digest('hex')).toBe(expectedSha);
     } finally {
+      storeB?.close();
+      appBHandle?.closeStorage();
+      appAHandle?.closeStorage();
       fs.rmSync(dirA, { recursive: true, force: true });
       fs.rmSync(dirB, { recursive: true, force: true });
     }
@@ -858,10 +878,14 @@ describe('P7.1 Regression — 7. Full backup/restore with uploads, mandatory pre
 
   it('aborts restore without mutating SQLite if mandatory pre-restore safety backup cannot be written', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-p71-guard-'));
+    let store: MvpDataStore | null = null;
+    let sqlite: SqliteMvpStorage | null = null;
     try {
-      const store = new MvpDataStore(dir);
+      store = new MvpDataStore(dir);
       const originalProjectName = store.getState().projects[0].name;
       const backup = store.exportBackup();
+      store.close();
+      store = null;
 
       // Mutate backup payload to a different project name and re-sign
       const mutatedData = structuredClone(backup.data);
@@ -872,27 +896,32 @@ describe('P7.1 Regression — 7. Full backup/restore with uploads, mandatory pre
         sha256: crypto.createHash('sha256').update(JSON.stringify(mutatedData)).digest('hex'),
       };
 
-      const sqlite = new SqliteMvpStorage(dir);
+      sqlite = new SqliteMvpStorage(dir);
 
       // Corrupt backups directory by replacing it with a regular file so pre-restore backup write MUST fail
       const backupsPath = path.join(dir, 'backups');
       fs.rmSync(backupsPath, { recursive: true, force: true });
       fs.writeFileSync(backupsPath, 'block-dir-creation');
 
-      expect(() => sqlite.importBackup(mutatedEnvelope)).toThrow();
+      expect(() => sqlite!.importBackup(mutatedEnvelope)).toThrow();
 
       // Existing data must remain intact!
       const reloaded = sqlite.load();
       expect(reloaded?.projects[0].name).toBe(originalProjectName);
     } finally {
+      sqlite?.close();
+      store?.close();
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 
   it('rejects non-HTTPS and non-allowlisted OpenRouter endpoints in settings API and adapter', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-p71-or-'));
+    let appHandle: ReturnType<typeof createApiAppWithLifecycle> | null = null;
+    let store: MvpDataStore | null = null;
     try {
-      const app = createApiApp({ dataDir: tmpDir });
+      appHandle = createApiAppWithLifecycle({ dataDir: tmpDir });
+      const app = appHandle.app;
 
       const httpRes = await request(app).put('/api/v1/mvp/settings/openrouter').send({
         baseUrl: 'http://openrouter.ai/api/v1',
@@ -910,7 +939,10 @@ describe('P7.1 Regression — 7. Full backup/restore with uploads, mandatory pre
       });
       expect(evilRes.status).toBe(422);
 
-      const store = new MvpDataStore(tmpDir);
+      appHandle.closeStorage();
+      appHandle = null;
+
+      store = new MvpDataStore(tmpDir);
       const fakeTransport: OpenRouterTransport = async () => ({ status: 200, bodyText: '{}' });
       await expect(
         classifyLinesWithOpenRouter(
@@ -926,6 +958,8 @@ describe('P7.1 Regression — 7. Full backup/restore with uploads, mandatory pre
         ),
       ).rejects.toThrow(/https|разреш|openrouter|домен/i);
     } finally {
+      store?.close();
+      appHandle?.closeStorage();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });

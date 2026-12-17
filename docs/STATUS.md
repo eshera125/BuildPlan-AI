@@ -288,9 +288,26 @@ Commit (если создан): не создан локально (синхро
 - Повторный прогон `.github/workflows/windows-build.yml` в GitHub Actions (`windows-latest`) после синхронизации с GitHub — задача остаётся незавершённой до зелёного прогона workflow и выпуска `BuildPlan-AI-Windows-x64-Portable.zip`.
 ```
 
+---
 
+### 2026-12-17 — P7.2 Windows SQLite Lifecycle Closure, Packager Hardening & Parallel CI Jobs (после Run ID 50136945709)
 
-
-
-
-
+```text
+Дата / ветка / агент: 2026-12-17 / main / AI Studio Build
+Фаза и задача: Устранение EBUSY при удалении временных SQLite-каталогов на Windows (Run ID 50136945709), аудит оставшихся Windows-рисков и разделение Windows CI на параллельные джобы Node.js и .NET
+Что сделано:
+- Корректное закрытие SQLite во всех тестах (без подавления EBUSY, без отключения тестов и без замены SQLite на MemoryMvpStorage):
+  - `tests/api.test.ts`, `tests/mvp.test.ts`, `tests/p7_hardening.test.ts`, `tests/p7_1_corrections.test.ts`, `tests/p7_2_distribution.test.ts` переведены на `createApiAppWithLifecycle` с гарантированным `closeStorage()` / `store.close()` / `sqlite.close()` в `finally` и `afterAll` до `fs.rmSync`, включая повторно открываемые экземпляры БД.
+  - Добавлен регрессионный тест в `tests/p7_2_distribution.test.ts`: создание БД, запись, закрытие, повторное открытие, проверка данных, закрытие и строгое удаление каталога (`fs.rmSync(dir, { recursive: true, force: false })`).
+- Надёжное закрытие SQLite и запуск на Windows в приложении:
+  - `src/server/storage/sqliteStorage.ts`: `PRAGMA wal_checkpoint(TRUNCATE)` перед `db.close()` для сброса `-wal`/`-shm` на Windows и закрытие дескриптора при ошибке в `openAndMigrate()`.
+  - `src/server/prodServer.ts`: страховочный `process.once('exit', () => closeStorage())` и регистронезависимое сравнение буквы диска в `isEntryPoint` на `win32`.
+- Превентивный аудит `scripts/build-portable-windows.ps1` и лаунчера C#/.NET 10:
+  - В `scripts/build-portable-windows.ps1` исправлено создание родительского каталога `"Папка с пробелами"` до `Copy-Item` в smoke-тесте.
+  - Заменены обработчики `DataReceivedEventHandler` (падающие на ThreadPool без PowerShell Runspace) на асинхронное чтение `$proc.StandardOutput.ReadToEndAsync()` / `$proc.StandardError.ReadToEndAsync()` с ожиданием завершения процесса до очистки временного каталога.
+- Разделение `.github/workflows/windows-build.yml` на 3 джобы:
+  - Параллельные `verify-node` (Node 22.14.0, `node:sqlite`, `npm ci`, `verify-platform-deps.mjs`, `npm run lint`, `npm test`, `npm run build:prod`) и `verify-launcher` (.NET 10 через `global.json`, `dotnet test`, `dotnet build`).
+  - Итоговый `package-windows-portable` (`needs: [verify-node, verify-launcher]`): сборка `BuildPlan.exe`, smoke-тест с кириллицей и пробелами, публикация `BuildPlan-AI-Windows-x64-Portable.zip` + `.sha256` и релиз на тегах `v*`.
+Что НЕ проверено (критерий завершения НЕ закрыт до зелёного прогона GitHub Actions):
+- Повторный прогон `.github/workflows/windows-build.yml` на `windows-latest` (Vitest на Windows без EBUSY, `dotnet test`, `dotnet publish`, smoke-тест PowerShell и публикация `BuildPlan-AI-Windows-x64-Portable.zip`).
+```

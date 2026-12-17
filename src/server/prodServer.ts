@@ -241,6 +241,9 @@ export async function startProductionServer(
     };
     process.once('SIGINT', onSignal);
     process.once('SIGTERM', onSignal);
+    process.once('exit', () => {
+      closeStorage();
+    });
   }
 
   console.log(
@@ -256,10 +259,16 @@ export async function startProductionServer(
   };
 }
 
-// Run immediately only when executed as the main script (never on test imports)
+// Run immediately only when executed as the main script (never on test imports).
+// Compare case-insensitively on Windows where drive letter casing may differ.
+function normalizeEntryPath(filePath: string): string {
+  const resolved = path.resolve(filePath);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
 const isEntryPoint =
-  process.argv[1] &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+  Boolean(process.argv[1]) &&
+  normalizeEntryPath(process.argv[1]) === normalizeEntryPath(fileURLToPath(import.meta.url));
 
 if (isEntryPoint) {
   startProductionServer().catch((err) => {

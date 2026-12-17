@@ -170,13 +170,17 @@ BuildPlan AI — Портативная версия для Windows (x64)
         Write-Host "=== 6. Smoke-testing portable server from Cyrillic + spaces path ===" -ForegroundColor Cyan
         $smokeRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("BuildPlan Тест Пробелы " + [Guid]::NewGuid().ToString("N").Substring(0, 8))
         $smokeAppCopy = Join-Path $smokeRoot "Папка с пробелами\BuildPlan AI"
+        $smokeAppParent = Split-Path $smokeAppCopy -Parent
         $smokeDataRoot = Join-Path $smokeRoot "Данные пользователя"
         $smokeDataDir = Join-Path $smokeDataRoot "data"
         $smokeBackupsDir = Join-Path $smokeDataRoot "backups"
         $smokeConfigDir = Join-Path $smokeDataRoot "config"
         $smokeLogsDir = Join-Path $smokeDataRoot "logs"
-        New-Item -ItemType Directory -Path $smokeDataDir, $smokeBackupsDir, $smokeConfigDir, $smokeLogsDir -Force | Out-Null
+        New-Item -ItemType Directory -Path $smokeAppParent, $smokeDataDir, $smokeBackupsDir, $smokeConfigDir, $smokeLogsDir -Force | Out-Null
         Copy-Item $stageDir $smokeAppCopy -Recurse -Force
+        if (-not (Test-Path (Join-Path $smokeAppCopy "runtime\node\node.exe"))) {
+            throw "Copied smoke-test runtime\node\node.exe not found at $smokeAppCopy."
+        }
 
         # Find free loopback port
         $tcp = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
@@ -206,30 +210,19 @@ BuildPlan AI — Портативная версия для Windows (x64)
         $psi.Environment["APP_LOGS_DIR"] = $smokeLogsDir
         $psi.Environment["APP_INSTANCE_TOKEN"] = $instanceToken
 
-        $proc = New-Object System.Diagnostics.Process
-        $proc.StartInfo = $psi
-        $stderrBuilder = New-Object System.Text.StringBuilder
-        $stdoutBuilder = New-Object System.Text.StringBuilder
-        $stderrHandler = [System.Diagnostics.DataReceivedEventHandler]{
-            param($s, $e)
-            if ($null -ne $e.Data) { [void]$stderrBuilder.AppendLine($e.Data) }
-        }
-        $stdoutHandler = [System.Diagnostics.DataReceivedEventHandler]{
-            param($s, $e)
-            if ($null -ne $e.Data) { [void]$stdoutBuilder.AppendLine($e.Data) }
-        }
-        $proc.add_ErrorDataReceived($stderrHandler)
-        $proc.add_OutputDataReceived($stdoutHandler)
-        [void]$proc.Start()
-        $proc.BeginOutputReadLine()
-        $proc.BeginErrorReadLine()
+        # Use pure .NET ReadToEndAsync tasks (safe in both PS 5.1 and pwsh 7 without ThreadPool Runspace crashes)
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+        $stderrTask = $proc.StandardError.ReadToEndAsync()
         try {
             $healthy = $false
             for ($i = 0; $i -lt 40; $i++) {
                 Start-Sleep -Milliseconds 300
                 if ($proc.HasExited) {
                     $proc.WaitForExit()
-                    throw "Smoke test server exited prematurely (code $($proc.ExitCode)): $($stderrBuilder.ToString())"
+                    $stderrText = if ($stderrTask.Wait(2000)) { $stderrTask.Result } else { "<stderr timeout>" }
+                    $stdoutText = if ($stdoutTask.Wait(1000)) { $stdoutTask.Result } else { "" }
+                    throw "Smoke test server exited prematurely (code $($proc.ExitCode)). Stderr: $stderrText Stdout: $stdoutText"
                 }
                 try {
                     $health = Invoke-RestMethod -Uri "http://127.0.0.1:$smokePort/api/v1/health" -TimeoutSec 2
@@ -242,7 +235,10 @@ BuildPlan AI — Портативная версия для Windows (x64)
                 }
             }
             if (-not $healthy) {
-                throw "Smoke test server did not become healthy on 127.0.0.1:$smokePort. Stderr: $($stderrBuilder.ToString())"
+                try { $proc.Kill() } catch {}
+                try { [void]$proc.WaitForExit(3000) } catch {}
+                $stderrText = if ($stderrTask.Wait(2000)) { $stderrTask.Result } else { "<stderr timeout>" }
+                throw "Smoke test server did not become healthy on 127.0.0.1:$smokePort. Stderr: $stderrText"
             }
 
             # Verify client HTML is served
@@ -273,12 +269,14 @@ BuildPlan AI — Портативная версия для Windows (x64)
             Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$smokePort/api/v1/internal/shutdown" -Headers @{ "X-BuildPlan-Instance-Token" = $instanceToken } -TimeoutSec 3 | Out-Null
             if (-not $proc.WaitForExit(5000)) {
                 $proc.Kill()
+                [void]$proc.WaitForExit(3000)
                 throw "Server did not exit gracefully after /internal/shutdown."
             }
             Write-Host "Smoke test PASSED: health, identity, SQLite, Cyrillic+spaces path, CWD independence, origin guard, and graceful shutdown verified!" -ForegroundColor Green
         } finally {
             if ($proc -and -not $proc.HasExited) {
                 try { $proc.Kill() } catch {}
+                try { [void]$proc.WaitForExit(3000) } catch {}
             }
             if ($proc) { $proc.Dispose() }
             if (Test-Path $smokeRoot) { Remove-Item $smokeRoot -Recurse -Force -ErrorAction SilentlyContinue }

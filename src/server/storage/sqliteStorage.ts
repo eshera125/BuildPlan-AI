@@ -75,10 +75,11 @@ export class SqliteMvpStorage implements MvpStorageAdapter {
   }
 
   private openAndMigrate(): void {
+    let sqlite: DatabaseSync | null = null;
     try {
       fs.mkdirSync(this.baseDir, { recursive: true });
       fs.mkdirSync(this.backupsDir, { recursive: true });
-      const sqlite = new DatabaseSync(this.location);
+      sqlite = new DatabaseSync(this.location);
       sqlite.exec('PRAGMA journal_mode = WAL;');
       sqlite.exec('PRAGMA synchronous = FULL;');
       sqlite.exec('PRAGMA foreign_keys = ON;');
@@ -169,6 +170,13 @@ export class SqliteMvpStorage implements MvpStorageAdapter {
 
       this.db = sqlite;
     } catch (err) {
+      if (sqlite) {
+        try {
+          sqlite.close();
+        } catch {
+          // ignore close error during failed init
+        }
+      }
       throw new StoragePersistenceError(
         'STORAGE_READ_ERROR',
         `Не удалось открыть или инициализировать локальную базу данных SQLite (${this.location}).`,
@@ -505,6 +513,11 @@ export class SqliteMvpStorage implements MvpStorageAdapter {
   close(): void {
     if (this.db) {
       try {
+        try {
+          this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+        } catch {
+          // Non-fatal if DB is read-only or busy during shutdown
+        }
         this.db.close();
       } finally {
         this.db = null;

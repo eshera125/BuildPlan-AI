@@ -3,13 +3,14 @@ import os from 'node:os';
 import path from 'node:path';
 import request from 'supertest';
 import { afterAll, describe, expect, it } from 'vitest';
-import { createApiApp } from '../src/server/app.js';
+import { createApiAppWithLifecycle } from '../src/server/app.js';
 import { SYNTHETIC_DEMO_PRESETS } from '../src/server/services/demoService.js';
 
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'buildplan-p0-test-'));
-const app = createApiApp({ dataDir: tempDir });
+const { app, closeStorage } = createApiAppWithLifecycle({ dataDir: tempDir });
 
 afterAll(() => {
+  closeStorage();
   fs.rmSync(tempDir, { recursive: true, force: true });
 });
 
