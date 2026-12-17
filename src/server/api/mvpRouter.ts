@@ -18,6 +18,7 @@ import {
   classifyLinesWithOpenRouter,
   getPublicOpenRouterSettings,
   matchLinesLocallyWithCatalog,
+  suggestEstimateStructureWithOpenRouter,
 } from '../ai/openRouterAdapter.js';
 import { calculateMvpScenario, MVP_ENGINE_VERSION } from '../calculation/mvpEngine.js';
 import {
@@ -26,6 +27,7 @@ import {
   exploreScenarioVariants,
 } from '../calculation/scenarioSolver.js';
 import { MvpDataStore } from '../services/mvpStore.js';
+import { type BackupEnvelope, detectRuntimeEnvironment } from '../storage/storageAdapter.js';
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -40,9 +42,10 @@ const createProjectSchema = z.object({
   code: z.string().trim().max(40).default(''),
   clientName: z.string().trim().max(160).default(''),
   contractorName: z.string().trim().max(160).default(''),
-  taxBasis: z.enum(['without_vat', 'with_vat_20']).default('without_vat'),
+  taxBasis: z.enum(['without_vat', 'with_vat', 'with_vat_20']).default('without_vat'),
+  vatRatePct: z.string().trim().max(10).default('20'),
   defaultSupplyMode: z
-    .enum(['contractor_supplied', 'customer_supplied', 'works_only'])
+    .enum(['contractor_supplied', 'customer_supplied', 'works_only', 'mixed'])
     .default('contractor_supplied'),
   plannedStartDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Формат ГГГГ-ММ-ДД'),
   contractualFinishDate: z
@@ -73,9 +76,10 @@ const confirmImportSchema = z.object({
   sourceFileId: z.string().min(1),
   label: z.string().trim().min(1).max(140),
   comment: z.string().trim().max(400).default(''),
-  taxBasis: z.enum(['without_vat', 'with_vat_20']).default('without_vat'),
+  taxBasis: z.enum(['without_vat', 'with_vat', 'with_vat_20']).default('without_vat'),
+  vatRatePct: z.string().trim().max(10).optional(),
   defaultSupplyMode: z
-    .enum(['contractor_supplied', 'customer_supplied', 'works_only'])
+    .enum(['contractor_supplied', 'customer_supplied', 'works_only', 'mixed'])
     .default('contractor_supplied'),
   parentVersionId: z.string().nullable().default(null),
   saveProfileName: z.string().trim().max(100).optional(),
@@ -112,7 +116,11 @@ const scenarioExploreSchema = z.object({
       maxCrews: z.number().int().min(1).max(30),
     }),
   ),
-  maxVariants: z.number().int().min(1).max(100).optional(),
+  allowedWorkWeeks: z
+    .array(z.union([z.literal(5), z.literal(6), z.literal(7)]))
+    .max(3)
+    .optional(),
+  maxVariants: z.number().int().min(1).max(120).optional(),
 });
 
 const exportRequestSchema = z.object({
@@ -167,6 +175,7 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
       openRouterSettings: getPublicOpenRouterSettings(db.openRouter),
       engineVersion: MVP_ENGINE_VERSION,
       storageMode: store.getStorageMode(),
+      runtimeEnvironment: detectRuntimeEnvironment(),
     };
     res.json(payload);
   });
@@ -214,6 +223,7 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
       contractorName: parsed.data.contractorName,
       currency: 'RUB',
       taxBasis: parsed.data.taxBasis,
+      vatRatePct: parsed.data.vatRatePct,
       defaultSupplyMode: parsed.data.defaultSupplyMode,
       plannedStartDate: parsed.data.plannedStartDate,
       contractualFinishDate: parsed.data.contractualFinishDate,
@@ -240,6 +250,7 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
       workWeekDays: project.workWeekDays,
       holidays: [...project.holidays],
       taxBasis: project.taxBasis,
+      vatRatePct: project.vatRatePct,
       fixedOverhead: '0',
       monthlyOverhead: '0',
       otherDirectCost: '0',
@@ -298,10 +309,40 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
       return;
     }
     const body = req.body as Partial<ProjectRecord>;
+    // Cross-project ownership checks before mutating active references
+    if (typeof body.activeEstimateVersionId === 'string') {
+      const ev = db.estimateVersions.find(
+        (v) => v.id === body.activeEstimateVersionId && v.projectId === project.id,
+      );
+      if (!ev) {
+        res.status(422).json({
+          code: 'OWNERSHIP_VIOLATION',
+          message: 'Указанная версия сметы не принадлежит этому объекту.',
+        });
+        return;
+      }
+    }
+    if (typeof body.activeScenarioId === 'string') {
+      const scn = db.scenarios.find(
+        (s) => s.id === body.activeScenarioId && s.projectId === project.id,
+      );
+      if (!scn) {
+        res.status(422).json({
+          code: 'OWNERSHIP_VIOLATION',
+          message: 'Указанный сценарий не принадлежит этому объекту.',
+        });
+        return;
+      }
+    }
+
     if (typeof body.name === 'string' && body.name.trim()) project.name = body.name.trim().slice(0, 180);
     if (typeof body.clientName === 'string') project.clientName = body.clientName.trim().slice(0, 160);
     if (typeof body.contractorName === 'string') project.contractorName = body.contractorName.trim().slice(0, 160);
     if (typeof body.archived === 'boolean') project.archived = body.archived;
+    if (body.taxBasis === 'without_vat' || body.taxBasis === 'with_vat' || body.taxBasis === 'with_vat_20') {
+      project.taxBasis = body.taxBasis;
+    }
+    if (typeof body.vatRatePct === 'string') project.vatRatePct = body.vatRatePct.trim().slice(0, 10);
     if (typeof body.activeEstimateVersionId === 'string' || body.activeEstimateVersionId === null) {
       project.activeEstimateVersionId = body.activeEstimateVersionId;
     }
@@ -360,6 +401,63 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
     },
   );
 
+  // P7: Suggest Excel sheet structure (local heuristic or optional OpenRouter on first 15 rows)
+  router.post('/projects/:projectId/import/suggest-structure', async (req, res, next) => {
+    try {
+      const db = store.getState();
+      const project = db.projects.find((p) => p.id === req.params.projectId);
+      if (!project) {
+        res.status(404).json({ code: 'PROJECT_NOT_FOUND', message: 'Объект не найден.' });
+        return;
+      }
+      const body = req.body as {
+        sourceFileId?: string;
+        sheetName?: string;
+        useOpenRouter?: boolean;
+      };
+      if (!body.sourceFileId) {
+        res.status(422).json({ code: 'MISSING_SOURCE_FILE', message: 'Укажите sourceFileId.' });
+        return;
+      }
+      const srcMeta = db.sourceFiles.find(
+        (f) => f.id === body.sourceFileId && f.projectId === project.id,
+      );
+      if (!srcMeta) {
+        res.status(404).json({
+          code: 'SOURCE_FILE_OWNERSHIP_ERROR',
+          message: 'Исходный файл не найден или принадлежит другому объекту.',
+        });
+        return;
+      }
+      const buf = store.readSourceFileBuffer(srcMeta.id);
+      if (!buf) {
+        res.status(404).json({ code: 'SOURCE_FILE_MISSING', message: 'Содержимое файла не найдено.' });
+        return;
+      }
+      const { inspectWorkbookBuffer } = await import('../import/excelImporter.js');
+      const inspection = await inspectWorkbookBuffer(buf);
+      const sheet =
+        inspection.sheets.find((s) => s.name === body.sheetName) ?? inspection.sheets[0];
+      if (!sheet) {
+        res.status(404).json({ code: 'SHEET_NOT_FOUND', message: 'Лист Excel не найден.' });
+        return;
+      }
+      try {
+        const suggestion = await suggestEstimateStructureWithOpenRouter(sheet, db.openRouter, {
+          useOpenRouter: Boolean(body.useOpenRouter),
+        });
+        res.json(suggestion);
+      } catch (err) {
+        res.status(422).json({
+          code: 'AI_STRUCTURE_ERROR',
+          message: err instanceof Error ? err.message : 'Ошибка определения структуры листа.',
+        });
+      }
+    } catch (err) {
+      next(err);
+    }
+  });
+
   // Confirm Excel Import with Column Mapping -> Creates Draft/New EstimateVersion + Diff
   router.post('/projects/:projectId/import/confirm', async (req, res, next) => {
     try {
@@ -374,6 +472,29 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
       if (!parsed.success) {
         res.status(422).json(formatZod(parsed.error));
         return;
+      }
+
+      // Ownership check: sourceFileId must belong to this project
+      const srcMeta = db.sourceFiles.find((f) => f.id === parsed.data.sourceFileId);
+      if (!srcMeta || srcMeta.projectId !== project.id) {
+        res.status(404).json({
+          code: 'SOURCE_FILE_OWNERSHIP_ERROR',
+          message: 'Исходный загруженный файл не найден или принадлежит другому объекту.',
+        });
+        return;
+      }
+
+      if (parsed.data.parentVersionId) {
+        const parentCheck = db.estimateVersions.find(
+          (v) => v.id === parsed.data.parentVersionId && v.projectId === project.id,
+        );
+        if (!parentCheck) {
+          res.status(422).json({
+            code: 'OWNERSHIP_VIOLATION',
+            message: 'Указанная родительская версия сметы не принадлежит этому объекту.',
+          });
+          return;
+        }
       }
 
       const buf = store.readSourceFileBuffer(parsed.data.sourceFileId);
@@ -424,6 +545,7 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
         label: parsed.data.label,
         comment: parsed.data.comment,
         taxBasis: parsed.data.taxBasis,
+        vatRatePct: parsed.data.vatRatePct ?? project.vatRatePct ?? '20',
         profileSnapshot: parsed.data.profile,
         lines,
         reconciliation,
@@ -576,6 +698,143 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
     res.json(db.catalog);
   });
 
+  // P7: Save user-confirmed estimate mappings, norms, rates, and dependencies back into Catalog
+  router.post('/catalog/learn-mappings', (req, res) => {
+    const db = store.getState();
+    const body = req.body as {
+      mappings?: Array<{
+        description: string;
+        section: string;
+        unit: string;
+        workTypeCode?: string | null;
+        newWorkTypeLabel?: string | null;
+        trade?: string;
+        normPerShift?: string | null;
+        crewSize?: number | null;
+        pieceRate?: string | null;
+      }>;
+      dependencies?: Array<{
+        predecessorWorkTypeCode: string;
+        successorWorkTypeCode: string;
+        lagDays: number;
+        lagCalendar: 'work' | 'calendar';
+        rationale: string;
+      }>;
+    };
+
+    const today = new Date().toISOString().slice(0, 10);
+    let addedWorkTypes = 0;
+    let addedAliases = 0;
+    let addedNorms = 0;
+    let addedRates = 0;
+    let addedDeps = 0;
+
+    for (const item of body.mappings ?? []) {
+      const cleanDesc = (item.description ?? '').trim();
+      if (!cleanDesc) continue;
+
+      let wt = item.workTypeCode
+        ? db.catalog.workTypes.find((w) => w.code === item.workTypeCode) ?? null
+        : null;
+
+      if (!wt && item.newWorkTypeLabel?.trim()) {
+        const codeSlug = `USR-${crypto.randomUUID().slice(0, 6).toUpperCase()}`;
+        wt = {
+          id: `wt_${crypto.randomUUID().slice(0, 8)}`,
+          code: codeSlug,
+          section: item.section?.trim() || 'Прочее',
+          label: item.newWorkTypeLabel.trim().slice(0, 140),
+          baseUnit: item.unit?.trim() || 'шт',
+          aliases: [cleanDesc.toLowerCase().slice(0, 80)],
+          trade: item.trade?.trim() || 'Монтажники',
+          description: `Подтверждено пользователем из сметы (${today})`,
+          active: true,
+        };
+        db.catalog.workTypes.push(wt);
+        addedWorkTypes += 1;
+      } else if (wt) {
+        const aliasNorm = cleanDesc.toLowerCase().slice(0, 80);
+        if (!wt.aliases.some((a) => a.toLowerCase() === aliasNorm)) {
+          wt.aliases.push(aliasNorm);
+          addedAliases += 1;
+        }
+      }
+
+      if (wt && item.normPerShift && Number(item.normPerShift) > 0) {
+        const existingNorm = db.catalog.norms.find((n) => n.workTypeId === wt!.id);
+        if (!existingNorm) {
+          db.catalog.norms.push({
+            id: `norm_${crypto.randomUUID().slice(0, 8)}`,
+            workTypeId: wt.id,
+            label: `${wt.label} (подтверждено пользователем)`,
+            method: 'Стандартный',
+            crewSize: Math.max(1, Math.min(50, item.crewSize ?? 4)),
+            normMode: 'per_shift',
+            quantityPerShift: item.normPerShift,
+            personHoursPerUnit: null,
+            shiftHours: '8',
+            unit: wt.baseUnit,
+            source: 'confirmed',
+            effectiveFrom: today,
+            effectiveTo: null,
+            notes: 'Сохранено из подтверждённого сопоставления сметы',
+          });
+          addedNorms += 1;
+        }
+      }
+
+      if (wt && item.pieceRate && Number(item.pieceRate) >= 0) {
+        const existingRate = db.catalog.rates.find(
+          (r) => r.targetId === wt!.id && r.rateType === 'piece_per_unit',
+        );
+        if (!existingRate) {
+          db.catalog.rates.push({
+            id: `rate_${crypto.randomUUID().slice(0, 8)}`,
+            targetType: 'work_type',
+            targetId: wt.id,
+            label: `Сдельная ставка — ${wt.label}`,
+            rateType: 'piece_per_unit',
+            amount: item.pieceRate,
+            unit: wt.baseUnit,
+            includedCharges: 'Прямая сдельная оплата',
+            effectiveFrom: today,
+            effectiveTo: null,
+            source: 'confirmed',
+            notes: 'Сохранено из подтверждённого сопоставления сметы',
+          });
+          addedRates += 1;
+        }
+      }
+    }
+
+    for (const dep of body.dependencies ?? []) {
+      const exists = db.catalog.dependencyTemplates.some(
+        (d) =>
+          d.predecessorWorkTypeCode === dep.predecessorWorkTypeCode &&
+          d.successorWorkTypeCode === dep.successorWorkTypeCode,
+      );
+      if (!exists && dep.predecessorWorkTypeCode !== dep.successorWorkTypeCode) {
+        db.catalog.dependencyTemplates.push({
+          id: `dt_${crypto.randomUUID().slice(0, 8)}`,
+          predecessorWorkTypeCode: dep.predecessorWorkTypeCode,
+          successorWorkTypeCode: dep.successorWorkTypeCode,
+          relation: 'FS',
+          lagDays: Math.max(0, Math.min(90, dep.lagDays ?? 0)),
+          lagCalendar: dep.lagCalendar ?? 'work',
+          rationale: dep.rationale || 'Подтверждено пользователем',
+          source: 'confirmed',
+        });
+        addedDeps += 1;
+      }
+    }
+
+    store.persist();
+    res.json({
+      catalog: db.catalog,
+      summary: { addedWorkTypes, addedAliases, addedNorms, addedRates, addedDeps },
+    });
+  });
+
   // --- P3/P4: Scenarios ---
   router.post('/projects/:projectId/scenarios', (req, res) => {
     const db = store.getState();
@@ -590,6 +849,32 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
       estimateVersionId?: string;
       generateFromEstimate?: boolean;
     };
+
+    // Ownership checks for cloneFromScenarioId & estimateVersionId
+    if (body.cloneFromScenarioId) {
+      const checkSrc = db.scenarios.find(
+        (s) => s.id === body.cloneFromScenarioId && s.projectId === project.id,
+      );
+      if (!checkSrc) {
+        res.status(422).json({
+          code: 'OWNERSHIP_VIOLATION',
+          message: 'Указанный исходный сценарий для клонирования не принадлежит этому объекту.',
+        });
+        return;
+      }
+    }
+    if (body.estimateVersionId) {
+      const checkEv = db.estimateVersions.find(
+        (e) => e.id === body.estimateVersionId && e.projectId === project.id,
+      );
+      if (!checkEv) {
+        res.status(422).json({
+          code: 'OWNERSHIP_VIOLATION',
+          message: 'Указанная версия сметы не принадлежит этому объекту.',
+        });
+        return;
+      }
+    }
 
     const now = new Date().toISOString();
     const sourceScn = body.cloneFromScenarioId
@@ -622,6 +907,7 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
         workWeekDays: project.workWeekDays,
         holidays: [...project.holidays],
         taxBasis: project.taxBasis,
+        vatRatePct: project.vatRatePct,
         fixedOverhead: '120000',
         monthlyOverhead: '180000',
         otherDirectCost: '0',
@@ -658,13 +944,18 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
     }
 
     const ev = scenario.estimateVersionId
-      ? db.estimateVersions.find((e) => e.id === scenario.estimateVersionId) ?? null
+      ? db.estimateVersions.find(
+          (e) => e.id === scenario.estimateVersionId && e.projectId === project.id,
+        ) ?? null
       : null;
 
     if (body.generateFromEstimate && ev) {
       const gen = store.generateOperationsFromEstimate(ev, scenario.fronts, scenario.resourcePools);
+      scenario.fronts = gen.fronts;
       scenario.operations = gen.operations;
       scenario.dependencies = gen.dependencies;
+      scenario.taxBasis = ev.taxBasis;
+      scenario.vatRatePct = ev.vatRatePct;
     }
 
     scenario.latestSnapshot = calculateMvpScenario(scenario, { estimateVersion: ev });
@@ -705,6 +996,7 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
       workWeekDays: body.workWeekDays ?? existing.workWeekDays,
       holidays: Array.isArray(body.holidays) ? body.holidays : existing.holidays,
       taxBasis: body.taxBasis ?? existing.taxBasis,
+      vatRatePct: body.vatRatePct !== undefined ? body.vatRatePct : existing.vatRatePct,
       fixedOverhead: body.fixedOverhead ?? existing.fixedOverhead,
       monthlyOverhead: body.monthlyOverhead ?? existing.monthlyOverhead,
       otherDirectCost: body.otherDirectCost ?? existing.otherDirectCost,
@@ -719,7 +1011,9 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
     };
 
     const ev = updated.estimateVersionId
-      ? db.estimateVersions.find((e) => e.id === updated.estimateVersionId) ?? null
+      ? db.estimateVersions.find(
+          (e) => e.id === updated.estimateVersionId && e.projectId === updated.projectId,
+        ) ?? null
       : null;
 
     updated.latestSnapshot = calculateMvpScenario(updated, {
@@ -732,12 +1026,70 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
     res.json(updated);
   });
 
+  // Freeze scenario (makes it immutable; further changes require cloning)
+  router.post('/scenarios/:scenarioId/freeze', (req, res) => {
+    const db = store.getState();
+    const scenario = db.scenarios.find((s) => s.id === req.params.scenarioId);
+    if (!scenario) {
+      res.status(404).json({ code: 'SCENARIO_NOT_FOUND', message: 'Сценарий не найден.' });
+      return;
+    }
+    scenario.isFrozen = true;
+    scenario.updatedAt = new Date().toISOString();
+    store.persist();
+    res.json(scenario);
+  });
+
+  // Period-based schedule window loader (S-P7-3: supports multi-year schedules efficiently)
+  router.get('/scenarios/:scenarioId/schedule-window', (req, res) => {
+    const db = store.getState();
+    const scenario = db.scenarios.find((s) => s.id === req.params.scenarioId);
+    if (!scenario) {
+      res.status(404).json({ code: 'SCENARIO_NOT_FOUND', message: 'Сценарий не найден.' });
+      return;
+    }
+    const ev = scenario.estimateVersionId
+      ? db.estimateVersions.find(
+          (e) => e.id === scenario.estimateVersionId && e.projectId === scenario.projectId,
+        ) ?? null
+      : null;
+    const snap = scenario.latestSnapshot ?? calculateMvpScenario(scenario, { estimateVersion: ev });
+    const allDays = snap.schedule.dailyLoad;
+
+    const from = typeof req.query.from === 'string' ? req.query.from : null;
+    const to = typeof req.query.to === 'string' ? req.query.to : null;
+    const offset = Math.max(0, Number(req.query.offset ?? 0) || 0);
+    const limit = Math.min(365, Math.max(1, Number(req.query.limit ?? 90) || 90));
+
+    let filtered = allDays;
+    if (from) filtered = filtered.filter((d) => d.date >= from);
+    if (to) filtered = filtered.filter((d) => d.date <= to);
+
+    const slice = filtered.slice(offset, offset + limit);
+    res.json({
+      scenarioId: scenario.id,
+      totalDays: filtered.length,
+      offset,
+      limit,
+      dailyLoad: slice,
+      monthlyLoadSummary: snap.schedule.monthlyLoadSummary ?? [],
+      monthsAxis: snap.schedule.monthsAxis,
+    });
+  });
+
   // Regenerate scenario operations from its linked EstimateVersion + Catalog auto-substitution
   router.post('/scenarios/:scenarioId/generate-from-estimate', (req, res) => {
     const db = store.getState();
     const scenario = db.scenarios.find((s) => s.id === req.params.scenarioId);
     if (!scenario) {
       res.status(404).json({ code: 'SCENARIO_NOT_FOUND', message: 'Сценарий не найден.' });
+      return;
+    }
+    if (scenario.isFrozen) {
+      res.status(409).json({
+        code: 'SCENARIO_FROZEN',
+        message: 'Зафиксированный сценарий неизменяем — создайте копию для пересборки из сметы.',
+      });
       return;
     }
     const body = req.body as { estimateVersionId?: string };
@@ -747,8 +1099,18 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
       res.status(404).json({ code: 'VERSION_NOT_FOUND', message: 'Версия сметы не выбрана или не найдена.' });
       return;
     }
+    if (ev.projectId !== scenario.projectId) {
+      res.status(422).json({
+        code: 'OWNERSHIP_VIOLATION',
+        message: 'Указанная версия сметы принадлежит другому объекту.',
+      });
+      return;
+    }
     scenario.estimateVersionId = ev.id;
+    scenario.taxBasis = ev.taxBasis;
+    scenario.vatRatePct = ev.vatRatePct;
     const gen = store.generateOperationsFromEstimate(ev, scenario.fronts, scenario.resourcePools);
+    scenario.fronts = gen.fronts;
     scenario.operations = gen.operations;
     scenario.dependencies = gen.dependencies;
     scenario.updatedAt = new Date().toISOString();
@@ -757,7 +1119,7 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
     res.json(scenario);
   });
 
-  // Delete scenario (non-baseline)
+  // Delete scenario (strictly blocks frozen scenarios and scenarios referenced by any baseline!)
   router.delete('/scenarios/:scenarioId', (req, res) => {
     const db = store.getState();
     const idx = db.scenarios.findIndex((s) => s.id === req.params.scenarioId);
@@ -766,6 +1128,21 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
       return;
     }
     const removed = db.scenarios[idx];
+    if (removed.isFrozen) {
+      res.status(409).json({
+        code: 'SCENARIO_FROZEN',
+        message: 'Нельзя удалить зафиксированный сценарий.',
+      });
+      return;
+    }
+    const referencedByBaseline = db.baselines.some((b) => b.scenarioId === removed.id);
+    if (referencedByBaseline) {
+      res.status(409).json({
+        code: 'SCENARIO_REFERENCED_BY_BASELINE',
+        message: 'Нельзя удалить сценарий, на основе которого утверждён базовый план.',
+      });
+      return;
+    }
     db.scenarios.splice(idx, 1);
     const proj = db.projects.find((p) => p.id === removed.projectId);
     if (proj && proj.activeScenarioId === removed.id) {
@@ -870,37 +1247,40 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
       let estimateVersion: EstimateVersion | null = null;
 
       if (exportReq.sourceType === 'baseline') {
-        const baseline =
-          db.baselines.find(
-            (b) =>
-              b.projectId === project.id &&
-              (bodyExtra.baselineId ? b.id === bodyExtra.baselineId : b.id === project.baselineId),
-          ) ?? db.baselines.find((b) => b.projectId === project.id);
+        const baseline = bodyExtra.baselineId
+          ? db.baselines.find((b) => b.id === bodyExtra.baselineId && b.projectId === project.id)
+          : db.baselines.find((b) => b.projectId === project.id && b.id === project.baselineId) ??
+            db.baselines.find((b) => b.projectId === project.id);
         if (!baseline) {
           res.status(404).json({
             code: 'NO_BASELINE',
-            message: 'Утверждённый базовый план не найден. Сначала утвердите базовый план или выберите текущий сценарий.',
+            message: 'Утверждённый базовый план не найден или принадлежит другому объекту.',
           });
           return;
         }
         snapshot = baseline.snapshot;
         isBaseline = true;
         estimateVersion = snapshot.estimateVersionId
-          ? db.estimateVersions.find((e) => e.id === snapshot!.estimateVersionId) ?? null
+          ? db.estimateVersions.find(
+              (e) => e.id === snapshot!.estimateVersionId && e.projectId === project.id,
+            ) ?? null
           : null;
       } else {
-        const scenario =
-          db.scenarios.find(
-            (s) =>
-              s.projectId === project.id &&
-              (bodyExtra.scenarioId ? s.id === bodyExtra.scenarioId : s.id === project.activeScenarioId),
-          ) ?? db.scenarios.find((s) => s.projectId === project.id);
+        const scenario = bodyExtra.scenarioId
+          ? db.scenarios.find((s) => s.id === bodyExtra.scenarioId && s.projectId === project.id)
+          : db.scenarios.find((s) => s.projectId === project.id && s.id === project.activeScenarioId) ??
+            db.scenarios.find((s) => s.projectId === project.id);
         if (!scenario) {
-          res.status(404).json({ code: 'NO_SCENARIO', message: 'Сценарий для экспорта не найден.' });
+          res.status(404).json({
+            code: 'NO_SCENARIO',
+            message: 'Сценарий для экспорта не найден или принадлежит другому объекту.',
+          });
           return;
         }
         estimateVersion = scenario.estimateVersionId
-          ? db.estimateVersions.find((e) => e.id === scenario.estimateVersionId) ?? null
+          ? db.estimateVersions.find(
+              (e) => e.id === scenario.estimateVersionId && e.projectId === project.id,
+            ) ?? null
           : null;
         snapshot = scenario.latestSnapshot ?? calculateMvpScenario(scenario, { estimateVersion });
       }
@@ -987,6 +1367,35 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
     db.openRouter = parsed.data;
     store.persist();
     res.json(getPublicOpenRouterSettings(db.openRouter));
+  });
+
+  // --- P7 Storage Backup & Restore ---
+  router.get('/storage/backup', (_req, res) => {
+    const envelope = store.exportBackup();
+    const stamp = envelope.exportedAt.slice(0, 19).replace(/[:T]/g, '-');
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="BuildPlan_Backup_${stamp}.json"`,
+    );
+    res.json(envelope);
+  });
+
+  router.post('/storage/restore', (req, res, next) => {
+    try {
+      const envelope = req.body as BackupEnvelope;
+      const restored = store.importBackup(envelope);
+      res.json({
+        status: 'restored',
+        projectsCount: restored.projects.length,
+        scenariosCount: restored.scenarios.length,
+        estimateVersionsCount: restored.estimateVersions.length,
+        baselinesCount: restored.baselines.length,
+        storageMode: store.getStorageMode(),
+      });
+    } catch (err) {
+      next(err);
+    }
   });
 
   return router;

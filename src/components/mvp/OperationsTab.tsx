@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import Decimal from 'decimal.js';
 import { GitBranch, Layers, Milestone as MilestoneIcon, Plus, Split, Trash2 } from 'lucide-react';
 import type { PaymentMode, SupplyMode } from '../../shared/contracts';
 import type {
@@ -82,30 +83,67 @@ export function OperationsTab({ scenario, onUpdateScenario }: OperationsTabProps
   };
 
   const splitOperationAcrossFronts = (op: ScenarioOperation) => {
-    const vol = Number(op.volume) || 0;
-    const halfVol = Number((vol / 2).toFixed(3));
-    const remVol = Number((vol - halfVol).toFixed(3));
-    const wTot = Number(op.contractWorkTotal) || 0;
-    const halfW = Number((wTot / 2).toFixed(2));
-    const remW = Number((wTot - halfW).toFixed(2));
-    const mTot = Number(op.contractMaterialTotal) || 0;
-    const halfM = Number((mTot / 2).toFixed(2));
-    const remM = Number((mTot - halfM).toFixed(2));
-    const pMat = op.internalMaterialPurchaseCost !== null ? Number(op.internalMaterialPurchaseCost) : null;
+    const splitDec = (raw: string, dp: number): [string, string] => {
+      const total = new Decimal(raw || '0');
+      const half = total.div(2).toDecimalPlaces(dp, Decimal.ROUND_HALF_UP);
+      const rem = total.minus(half).toDecimalPlaces(dp, Decimal.ROUND_HALF_UP);
+      return [
+        dp === 2 ? half.toFixed(2) : half.toString(),
+        dp === 2 ? rem.toFixed(2) : rem.toString(),
+      ];
+    };
+
+    const [halfVol, remVol] = splitDec(op.volume, 3);
+    const [halfW, remW] = splitDec(op.contractWorkTotal, 2);
+    const [halfM, remM] = splitDec(op.contractMaterialTotal, 2);
+    const [halfC, remC] = splitDec(op.contractCombinedTotal, 2);
+    const [halfInfo, remInfo] =
+      op.informationalCustomerMaterial !== null
+        ? splitDec(op.informationalCustomerMaterial, 2)
+        : [null, null];
+    const [halfPMat, remPMat] =
+      op.internalMaterialPurchaseCost !== null
+        ? splitDec(op.internalMaterialPurchaseCost, 2)
+        : [null, null];
+
+    const firstAlloc = op.allocations.map((a) => {
+      const [q1] = splitDec(a.quantityShare, 3);
+      const [w1] = splitDec(a.contractWorkValue, 2);
+      const [m1] = splitDec(a.contractMaterialValue, 2);
+      const [c1] = splitDec(a.contractCombinedValue, 2);
+      return {
+        ...a,
+        quantityShare: q1,
+        contractWorkValue: w1,
+        contractMaterialValue: m1,
+        contractCombinedValue: c1,
+      };
+    });
+
+    const secondAlloc = op.allocations.map((a) => {
+      const [, q2] = splitDec(a.quantityShare, 3);
+      const [, w2] = splitDec(a.contractWorkValue, 2);
+      const [, m2] = splitDec(a.contractMaterialValue, 2);
+      const [, c2] = splitDec(a.contractCombinedValue, 2);
+      return {
+        ...a,
+        quantityShare: q2,
+        contractWorkValue: w2,
+        contractMaterialValue: m2,
+        contractCombinedValue: c2,
+      };
+    });
 
     const firstHalf: ScenarioOperation = {
       ...op,
       label: `${op.label} (часть 1)`,
-      volume: String(halfVol),
-      contractWorkTotal: halfW.toFixed(2),
-      contractMaterialTotal: halfM.toFixed(2),
-      internalMaterialPurchaseCost: pMat !== null ? (pMat / 2).toFixed(2) : null,
-      allocations: op.allocations.map((a) => ({
-        ...a,
-        quantityShare: String(Number(((Number(a.quantityShare) || 0) / 2).toFixed(3))),
-        contractWorkValue: ((Number(a.contractWorkValue) || 0) / 2).toFixed(2),
-        contractMaterialValue: ((Number(a.contractMaterialValue) || 0) / 2).toFixed(2),
-      })),
+      volume: halfVol,
+      contractWorkTotal: halfW,
+      contractMaterialTotal: halfM,
+      contractCombinedTotal: halfC,
+      informationalCustomerMaterial: halfInfo,
+      internalMaterialPurchaseCost: halfPMat,
+      allocations: firstAlloc,
     };
 
     const secondFront = scenario.fronts.find((f) => f.id !== op.frontId) ?? scenario.fronts[0] ?? null;
@@ -115,16 +153,13 @@ export function OperationsTab({ scenario, onUpdateScenario }: OperationsTabProps
       code: `${op.code}-2`,
       label: `${op.label} (часть 2)`,
       frontId: secondFront?.id ?? op.frontId,
-      volume: String(remVol),
-      contractWorkTotal: remW.toFixed(2),
-      contractMaterialTotal: remM.toFixed(2),
-      internalMaterialPurchaseCost: pMat !== null ? (pMat - Number((pMat / 2).toFixed(2))).toFixed(2) : null,
-      allocations: op.allocations.map((a) => ({
-        ...a,
-        quantityShare: String(Number(((Number(a.quantityShare) || 0) - Number(((Number(a.quantityShare) || 0) / 2).toFixed(3))).toFixed(3))),
-        contractWorkValue: ((Number(a.contractWorkValue) || 0) - Number(((Number(a.contractWorkValue) || 0) / 2).toFixed(2))).toFixed(2),
-        contractMaterialValue: ((Number(a.contractMaterialValue) || 0) - Number(((Number(a.contractMaterialValue) || 0) / 2).toFixed(2))).toFixed(2),
-      })),
+      volume: remVol,
+      contractWorkTotal: remW,
+      contractMaterialTotal: remM,
+      contractCombinedTotal: remC,
+      informationalCustomerMaterial: remInfo,
+      internalMaterialPurchaseCost: remPMat,
+      allocations: secondAlloc,
     };
 
     const nextOps = scenario.operations.flatMap((o) => (o.id === op.id ? [firstHalf, secondHalf] : [o]));
@@ -454,9 +489,10 @@ export function OperationsTab({ scenario, onUpdateScenario }: OperationsTabProps
                         >
                           <option value="contractor_supplied">Подрядчик</option>
                           <option value="customer_supplied">Давальческие</option>
+                          <option value="mixed">Смешанное</option>
                           <option value="works_only">Только работы</option>
                         </select>
-                        {op.supplyMode === 'contractor_supplied' && (
+                        {(op.supplyMode === 'contractor_supplied' || op.supplyMode === 'mixed') && (
                           <input
                             type="text"
                             value={op.internalMaterialPurchaseCost ?? ''}

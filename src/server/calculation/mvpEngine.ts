@@ -5,6 +5,7 @@ import type {
   DailyProjectLoad,
   EstimateVersion,
   GroupScheduleRollup,
+  MonthlyProjectLoadSummary,
   MvpCalculationSnapshot,
   ScenarioOperation,
   ScenarioRecord,
@@ -15,6 +16,7 @@ import type {
 import {
   addCalendarDays,
   computeProRataMonthFraction,
+  daysInCalendarMonth,
   diffCalendarDays,
   inclusiveCalendarDays,
   isValidIsoDate,
@@ -30,13 +32,19 @@ import {
   parseStrictDecimal,
   roundMoney,
 } from './decimalUtils.js';
+import {
+  formatTaxBasisLabel,
+  isAccountableRowType,
+  normalizeTaxBasis,
+  resolveEstimateLineContractMoney,
+} from './estimateFinance.js';
 
-export const MVP_ENGINE_VERSION = '1.0.0-mvp';
+export const MVP_ENGINE_VERSION = '1.1.0-p7';
 export const MVP_ROUNDING_RULE =
   'Decimal (ROUND_HALF_UP до 0,01 ₽; итог = сумма округлённых статей)';
 
 const MAX_HORIZON_DAYS = 1825; // 5 years guard against infinite loops (S05)
-const MAX_DAILY_LOAD_DAYS = 365; // Cap serialized daily array for very long schedules
+const MAX_DAILY_LOAD_DAYS = MAX_HORIZON_DAYS; // S-P7-3: no artificial 1-year truncation!
 
 const STATUS_LABELS: Record<CalculationStatus, string> = {
   complete: 'Расчёт полный',
@@ -52,6 +60,7 @@ function computeScenarioHash(scenario: ScenarioRecord): string {
     workWeekDays: scenario.workWeekDays,
     holidays: scenario.holidays,
     taxBasis: scenario.taxBasis,
+    vatRatePct: scenario.vatRatePct ?? null,
     fixedOverhead: scenario.fixedOverhead,
     monthlyOverhead: scenario.monthlyOverhead,
     otherDirectCost: scenario.otherDirectCost,
@@ -381,14 +390,23 @@ function auditAllocations(
   estimateVersion?: EstimateVersion | null,
 ): MvpCalculationSnapshot['allocationAudit'] {
   if (!estimateVersion) {
-    return { checkedLines: 0, unbalancedCount: 0, items: [] };
+    return {
+      checkedLines: 0,
+      unbalancedCount: 0,
+      unallocatedCount: 0,
+      estimateContractTotal: null,
+      allocatedContractTotal: null,
+      isRevenueReconciled: true,
+      items: [],
+    };
   }
-  const lineMap = new Map(estimateVersion.lines.map((l) => [l.id, l]));
   const qtyByLine = new Map<string, ExactDecimalValue>();
   const valByLine = new Map<string, ExactDecimalValue>();
+  const allocatedLineIds = new Set<string>();
 
   for (const op of operations) {
     for (const alloc of op.allocations) {
+      allocatedLineIds.add(alloc.estimateLineId);
       const q = parseStrictDecimal(alloc.quantityShare) ?? new ExactDecimal(0);
       const cf = parseStrictDecimal(alloc.conversionFactor) ?? new ExactDecimal(1);
       const lineQty = cf.gt(0) ? q.div(cf) : q;
@@ -408,45 +426,69 @@ function auditAllocations(
 
   const items: AllocationAuditItem[] = [];
   let unbalancedCount = 0;
+  let unallocatedCount = 0;
+  let expectedContractSum = new ExactDecimal(0);
+  let allocatedContractSum = new ExactDecimal(0);
 
-  for (const [lineId, allocQty] of qtyByLine.entries()) {
-    const line = lineMap.get(lineId);
-    if (!line) continue;
+  // F4: Audit EVERY accountable line in estimateVersion (including completely skipped lines!)
+  for (const line of estimateVersion.lines) {
+    if (!isAccountableRowType(line.rowType)) continue;
+    const resolved = resolveEstimateLineContractMoney(line);
     const expectedQty = parseStrictDecimal(line.quantity) ?? new ExactDecimal(0);
-    const expectedW = parseStrictDecimal(line.workTotal) ?? new ExactDecimal(0);
-    const expectedM =
-      line.supplyMode === 'customer_supplied'
-        ? new ExactDecimal(0)
-        : (parseStrictDecimal(line.materialTotal) ?? new ExactDecimal(0));
-    const expectedC = parseStrictDecimal(line.combinedTotal) ?? new ExactDecimal(0);
-    const expectedVal = roundMoney(expectedW.plus(expectedM).plus(expectedC));
-    const allocVal = roundMoney(valByLine.get(lineId) ?? new ExactDecimal(0));
+    const expectedVal = resolved.totalRevenue;
+    const isAllocated = allocatedLineIds.has(line.id);
+    const allocQty = qtyByLine.get(line.id) ?? new ExactDecimal(0);
+    const allocVal = roundMoney(valByLine.get(line.id) ?? new ExactDecimal(0));
+
+    expectedContractSum = expectedContractSum.plus(expectedVal);
+    allocatedContractSum = allocatedContractSum.plus(allocVal);
 
     const qtyOk = expectedQty.minus(allocQty).abs().lte(new ExactDecimal('0.01'));
     const valOk = expectedVal.minus(allocVal).abs().lte(new ExactDecimal('0.05'));
-    const isBalanced = qtyOk && valOk;
-    if (!isBalanced) unbalancedCount += 1;
+    const isZeroDummy = expectedQty.eq(0) && expectedVal.eq(0) && resolved.customerSuppliedInfo.eq(0);
+    const isBalanced = isZeroDummy ? true : isAllocated && qtyOk && valOk;
+
+    let itemStatus: AllocationAuditItem['status'] = 'balanced';
+    if (!isBalanced) {
+      unbalancedCount += 1;
+      if (!isAllocated) {
+        unallocatedCount += 1;
+        itemStatus = 'unallocated';
+      } else {
+        itemStatus = 'imbalanced';
+      }
+    }
 
     items.push({
-      estimateLineId: lineId,
+      estimateLineId: line.id,
       logicalLineKey: line.logicalLineKey,
       expectedQuantity: formatTrimmedDecimal(expectedQty, 3),
       allocatedQuantity: formatTrimmedDecimal(allocQty, 3),
       expectedValue: formatMoneyString(expectedVal),
       allocatedValue: formatMoneyString(allocVal),
       isBalanced,
+      status: itemStatus,
     });
   }
+
+  const isRevenueReconciled = expectedContractSum
+    .minus(allocatedContractSum)
+    .abs()
+    .lte(new ExactDecimal('0.05'));
 
   return {
     checkedLines: items.length,
     unbalancedCount,
+    unallocatedCount,
+    estimateContractTotal: formatMoneyString(roundMoney(expectedContractSum)),
+    allocatedContractTotal: formatMoneyString(roundMoney(allocatedContractSum)),
+    isRevenueReconciled,
     items,
   };
 }
 
 /**
- * Pure deterministic multi-operation MVP calculation engine (P2/P3/P4).
+ * Pure deterministic multi-operation MVP calculation engine (P2/P3/P4/P7).
  * Single source of truth for schedule, daily headcount, economics, baselines, and exports.
  * Zero side effects; zero HTTP/UI/LLM/DB dependencies.
  */
@@ -462,12 +504,15 @@ export function calculateMvpScenario(
   const requestSeq = options?.requestSeq ?? null;
   const inputHash = computeScenarioHash(scenario);
 
+  const normTax = normalizeTaxBasis(scenario.taxBasis, scenario.vatRatePct);
+  const taxLabel = formatTaxBasisLabel(scenario.taxBasis, scenario.vatRatePct);
+
   const diagnostics: DiagnosticMessage[] = [];
   const missingFields: MissingFieldInfo[] = [];
   const assumptions: string[] = [
-    scenario.taxBasis === 'without_vat'
+    normTax.kind === 'without_vat'
       ? 'Единая налоговая база расчёта: все суммы сопоставлены без НДС.'
-      : 'Единая налоговая база расчёта: все суммы сопоставлены с НДС 20%.',
+      : `Единая налоговая база расчёта: все суммы сопоставлены ${taxLabel.toLowerCase()}.`,
     'Эвристический ресурсный планировщик (FS + лаг, ограниченные пулы бригад и фронты работ, без двойного бронирования; глобальный оптимум не обещается).',
     'Точная десятичная арифметика (Decimal, ROUND_HALF_UP до 0,01 ₽); неизвестные значения не заменяются нулями.',
   ];
@@ -535,6 +580,81 @@ export function calculateMvpScenario(
       field: 'targetMarginPct',
       message: 'Целевая маржа должна быть ≥ 0% и строго меньше 100% (иначе деление на ноль).',
     });
+  }
+
+  // F10: Validate configurable VAT rate and reject mixed VAT bases between scenario, estimate version, and lines!
+  if (scenario.vatRatePct !== undefined) {
+    const vatDec = parseStrictDecimal(scenario.vatRatePct);
+    if (!vatDec || vatDec.lt(0) || vatDec.gte(100)) {
+      diagnostics.push({
+        code: 'INVALID_VAT_RATE',
+        severity: 'error',
+        field: 'vatRatePct',
+        message: 'Ставка НДС должна быть в диапазоне от 0% до 99.99%.',
+      });
+    }
+  }
+
+  if (options?.estimateVersion) {
+    const ev = options.estimateVersion;
+    const evTax = normalizeTaxBasis(ev.taxBasis, ev.vatRatePct);
+    if (
+      evTax.kind !== normTax.kind ||
+      (evTax.kind === 'with_vat' && evTax.vatRatePct !== normTax.vatRatePct)
+    ) {
+      diagnostics.push({
+        code: 'MIXED_VAT_BASIS',
+        severity: 'error',
+        field: 'taxBasis',
+        message: `Смешение налоговых баз: смета задана как «${formatTaxBasisLabel(ev.taxBasis, ev.vatRatePct)}», а сценарий — как «${taxLabel}». Приведите смету и сценарий к единой базе НДС.`,
+      });
+    } else {
+      const mismatchedLine = ev.lines.find(
+        (l) => isAccountableRowType(l.rowType) && normalizeTaxBasis(l.taxBasis, ev.vatRatePct).kind !== normTax.kind,
+      );
+      if (mismatchedLine) {
+        diagnostics.push({
+          code: 'MIXED_VAT_BASIS',
+          severity: 'error',
+          field: 'taxBasis',
+          message: `В смете смешаны строки с НДС и без НДС (например, строка «${mismatchedLine.description}»). Приведите все позиции к единой налоговой базе.`,
+        });
+      }
+    }
+  }
+
+  // Validate pool and front date windows
+  for (const pool of scenario.resourcePools) {
+    if (
+      pool.availabilityStart &&
+      pool.availabilityEnd &&
+      isValidIsoDate(pool.availabilityStart) &&
+      isValidIsoDate(pool.availabilityEnd) &&
+      diffCalendarDays(pool.availabilityStart, pool.availabilityEnd) < 0
+    ) {
+      diagnostics.push({
+        code: 'INVALID_POOL_WINDOW',
+        severity: 'error',
+        field: `resourcePool.${pool.id}`,
+        message: `Пул «${pool.name}»: дата начала доступности (${pool.availabilityStart}) позже даты окончания (${pool.availabilityEnd}).`,
+      });
+    }
+  }
+  for (const front of scenario.fronts) {
+    if (
+      front.releaseDate &&
+      front.availableUntil &&
+      isValidIsoDate(front.releaseDate) &&
+      isValidIsoDate(front.availableUntil) &&
+      diffCalendarDays(front.releaseDate, front.availableUntil) < 0
+    ) {
+      diagnostics.push({
+        code: 'INVALID_FRONT_WINDOW',
+        severity: 'error',
+        field: `front.${front.id}`,
+        message: `Фронт «${front.name}»: дата освобождения (${front.releaseDate}) позже даты закрытия (${front.availableUntil}).`,
+      });
+    }
   }
 
   // Validate calendar has at least one working day in next 60 days (S05 empty calendar guard)
@@ -781,10 +901,11 @@ export function calculateMvpScenario(
     0,
   );
 
-  // Track pool usage spans & max simultaneous crews for exact salary calculation (C03, C04)
+  // Track pool usage spans, max simultaneous crews, and daily active crews for exact salary & idle calculation (C03, C04, F8, F9)
   const poolFirstDate = new Map<string, string>();
   const poolLastDate = new Map<string, string>();
   const poolMaxSimultaneousCrews = new Map<string, number>();
+  const poolDailyActiveCrews = new Map<string, Map<string, number>>();
 
   const dailyRawMap = new Map<string, DailyProjectLoad>();
   let horizonExceeded = false;
@@ -800,7 +921,7 @@ export function calculateMvpScenario(
         code: 'HORIZON_EXCEEDED',
         severity: 'warning',
         message:
-          'Горизонт планирования превысил 5 лет: часть операций не завершена (проверьте доступность пулов, вехи или нормы).',
+          'Горизонт планирования превысил 5 лет: часть операций не завершена (проверьте доступность пулов, закрытие фронтов, вехи или нормы).',
       });
       break;
     }
@@ -827,9 +948,18 @@ export function calculateMvpScenario(
     for (const front of scenario.fronts) {
       const released =
         !front.releaseDate || diffCalendarDays(front.releaseDate, cursor) >= 0;
+      const beforeClose =
+        !front.availableUntil || diffCalendarDays(cursor, front.availableUntil) >= 0;
+      const isBlocked = (front.blockedPeriods ?? []).some(
+        (bp) =>
+          isValidIsoDate(bp.startDate) &&
+          isValidIsoDate(bp.endDate) &&
+          diffCalendarDays(bp.startDate, cursor) >= 0 &&
+          diffCalendarDays(cursor, bp.endDate) >= 0,
+      );
       frontAvailToday.set(
         front.id,
-        released ? (front.maxCrews ?? Number.POSITIVE_INFINITY) : 0,
+        released && beforeClose && !isBlocked ? (front.maxCrews ?? Number.POSITIVE_INFINITY) : 0,
       );
     }
 
@@ -911,19 +1041,20 @@ export function calculateMvpScenario(
 
       for (const { state: st } of ready) {
         const desiredCrews = Math.min(st.op.assignedCrews, st.frontCap);
-        let frontRemaining = st.op.frontId
+        // S-P7-2: Keep total front capacity separate from per-operation maxCrewsByFront!
+        const frontPoolRemaining = st.op.frontId
           ? (frontAvailToday.get(st.op.frontId) ?? Number.POSITIVE_INFINITY)
           : Number.POSITIVE_INFINITY;
-        if (st.op.maxCrewsByFront !== null) {
-          frontRemaining = Math.min(frontRemaining, st.op.maxCrewsByFront);
-        }
+        const opFrontLimit =
+          st.op.maxCrewsByFront !== null ? st.op.maxCrewsByFront : Number.POSITIVE_INFINITY;
+        const frontAllowedForOp = Math.min(frontPoolRemaining, opFrontLimit);
 
         const poolId = st.op.resourcePoolId;
         const poolRemaining = poolId
           ? (poolAvailToday.get(poolId) ?? 0)
           : Number.POSITIVE_INFINITY;
 
-        const grantedCrews = Math.min(desiredCrews, frontRemaining, poolRemaining);
+        const grantedCrews = Math.min(desiredCrews, frontAllowedForOp, poolRemaining);
 
         if (grantedCrews < desiredCrews) {
           if (poolId && poolRemaining < desiredCrews) {
@@ -938,14 +1069,20 @@ export function calculateMvpScenario(
             poolAvailToday.set(poolId, poolRemaining - grantedCrews);
             const usedNow = (poolUsedToday.get(poolId) ?? 0) + grantedCrews;
             poolUsedToday.set(poolId, usedNow);
+            let dailyPoolMap = poolDailyActiveCrews.get(poolId);
+            if (!dailyPoolMap) {
+              dailyPoolMap = new Map<string, number>();
+              poolDailyActiveCrews.set(poolId, dailyPoolMap);
+            }
+            dailyPoolMap.set(cursor, usedNow);
             if (!poolFirstDate.has(poolId)) poolFirstDate.set(poolId, cursor);
             poolLastDate.set(poolId, cursor);
             if (usedNow > (poolMaxSimultaneousCrews.get(poolId) ?? 0)) {
               poolMaxSimultaneousCrews.set(poolId, usedNow);
             }
           }
-          if (st.op.frontId && Number.isFinite(frontRemaining)) {
-            frontAvailToday.set(st.op.frontId, frontRemaining - grantedCrews);
+          if (st.op.frontId && Number.isFinite(frontPoolRemaining)) {
+            frontAvailToday.set(st.op.frontId, frontPoolRemaining - grantedCrews);
           }
 
           const dailyCap = st.effectiveOutputPerShift.mul(grantedCrews);
@@ -1079,7 +1216,47 @@ export function calculateMvpScenario(
 
   const monthsAxis = buildMonthsRange(scenario.plannedStartDate, visualEnd);
 
-  // 5. Economics — Revenue & Direct Costs (Exact Decimal, C01–C11)
+  // Build monthly headcount rollup for multi-year UI/export clarity (S-P7-3)
+  const monthlyBucketMap = new Map<
+    string,
+    { workDays: number; peakHeadcount: number; sumHeadcount: number; maxDeficit: number; byTradePeak: Record<string, number> }
+  >();
+  for (const d of dailyLoad) {
+    const ym = getYearMonth(d.date);
+    let bucket = monthlyBucketMap.get(ym);
+    if (!bucket) {
+      bucket = { workDays: 0, peakHeadcount: 0, sumHeadcount: 0, maxDeficit: 0, byTradePeak: {} };
+      monthlyBucketMap.set(ym, bucket);
+    }
+    if (d.isWorkday) {
+      bucket.workDays += 1;
+      bucket.sumHeadcount += d.totalHeadcount;
+    }
+    if (d.totalHeadcount > bucket.peakHeadcount) bucket.peakHeadcount = d.totalHeadcount;
+    if (d.deficitHeadcount > bucket.maxDeficit) bucket.maxDeficit = d.deficitHeadcount;
+    for (const [trade, hc] of Object.entries(d.byTrade)) {
+      if (hc > (bucket.byTradePeak[trade] ?? 0)) {
+        bucket.byTradePeak[trade] = hc;
+      }
+    }
+  }
+  const monthlyLoadSummary: MonthlyProjectLoadSummary[] = monthsAxis.map((month) => {
+    const b = monthlyBucketMap.get(month);
+    if (!b) {
+      return { month, workDays: 0, peakHeadcount: 0, avgHeadcount: '0.0', maxDeficit: 0, byTradePeak: {} };
+    }
+    const avg = b.workDays > 0 ? new ExactDecimal(b.sumHeadcount).div(b.workDays) : new ExactDecimal(0);
+    return {
+      month,
+      workDays: b.workDays,
+      peakHeadcount: b.peakHeadcount,
+      avgHeadcount: formatFixedString(avg, 1),
+      maxDeficit: b.maxDeficit,
+      byTradePeak: b.byTradePeak,
+    };
+  });
+
+  // 5. Economics — Revenue & Direct Costs (Exact Decimal, C01–C11, F1–F10)
   let revenueWork = new ExactDecimal(0);
   let revenueMaterial = new ExactDecimal(0);
   let revenueCombined = new ExactDecimal(0);
@@ -1105,8 +1282,12 @@ export function calculateMvpScenario(
       );
       informationalCustomerMaterial = informationalCustomerMaterial.plus(infoMat);
       rm = new ExactDecimal(0);
-    } else if (op.supplyMode === 'contractor_supplied') {
+    } else if (op.supplyMode === 'contractor_supplied' || op.supplyMode === 'mixed') {
       rm = roundMoney(parseStrictDecimal(op.contractMaterialTotal) ?? new ExactDecimal(0));
+      if (op.supplyMode === 'mixed' && op.informationalCustomerMaterial) {
+        const infoMat = roundMoney(parseStrictDecimal(op.informationalCustomerMaterial) ?? new ExactDecimal(0));
+        informationalCustomerMaterial = informationalCustomerMaterial.plus(infoMat);
+      }
     }
 
     revenueWork = revenueWork.plus(rw);
@@ -1168,8 +1349,12 @@ export function calculateMvpScenario(
     }
   }
 
-  // Salaried labor calculation — unique pools without double-counting sequential/overlapping tasks (C03, C04!)
+  // Salaried labor calculation — separates permanent_staff vs temporary_staff, tracks paid idle & unused staff (C03, C04, F8, F9)
   let costSalaryTotal: ExactDecimalValue | null = new ExactDecimal(0);
+  let costSalaryPermanent: ExactDecimalValue | null = new ExactDecimal(0);
+  let costSalaryTemporary: ExactDecimalValue | null = new ExactDecimal(0);
+  let costSalaryPaidIdle: ExactDecimalValue | null = new ExactDecimal(0);
+  let costSalaryUnusedStaff: ExactDecimalValue | null = new ExactDecimal(0);
   let costSalaryUnallocatedIdle: ExactDecimalValue | null = new ExactDecimal(0);
 
   const salariedOpsByGroup = new Map<string, OpSimState[]>();
@@ -1181,38 +1366,68 @@ export function calculateMvpScenario(
     salariedOpsByGroup.set(key, arr);
   }
 
+  // Also include permanent_staff salaried pools that had 0 assigned operations so unused permanent headcount is never hidden!
+  for (const pool of scenario.resourcePools) {
+    if (pool.paymentMode === 'salary' && pool.staffingType === 'permanent_staff' && pool.availableCrews > 0) {
+      const key = `pool:${pool.id}`;
+      if (!salariedOpsByGroup.has(key)) {
+        salariedOpsByGroup.set(key, []);
+      }
+    }
+  }
+
+  const markSalaryUnknown = (states: OpSimState[]) => {
+    costSalaryTotal = null;
+    costSalaryPermanent = null;
+    costSalaryTemporary = null;
+    costSalaryPaidIdle = null;
+    costSalaryUnusedStaff = null;
+    costSalaryUnallocatedIdle = null;
+    for (const s of states) opAllocatedSalaryMap.set(s.op.id, null);
+  };
+
   for (const [groupKey, states] of salariedOpsByGroup.entries()) {
     const isPool = groupKey.startsWith('pool:');
     const pool = isPool ? poolById.get(groupKey.slice(5)) ?? null : null;
+    const staffingType =
+      pool?.staffingType === 'permanent_staff'
+        ? 'permanent_staff'
+        : 'temporary_staff';
 
     const nonZeroStates = states.filter((s) => s.volume.gt(0));
-    if (nonZeroStates.length === 0) {
+    if (nonZeroStates.length === 0 && staffingType !== 'permanent_staff') {
       for (const s of states) opAllocatedSalaryMap.set(s.op.id, new ExactDecimal(0));
       continue;
     }
 
-    const salaryStr = pool?.monthlySalaryPerWorker ?? nonZeroStates[0].op.monthlySalaryPerWorker;
+    const salaryStr =
+      pool?.monthlySalaryPerWorker ?? nonZeroStates[0]?.op.monthlySalaryPerWorker ?? null;
     const monthlySalary = parseStrictDecimal(salaryStr);
 
     if (monthlySalary === null) {
-      costSalaryTotal = null;
-      costSalaryUnallocatedIdle = null;
-      for (const s of nonZeroStates) {
-        opAllocatedSalaryMap.set(s.op.id, null);
+      markSalaryUnknown(nonZeroStates);
+      if (nonZeroStates.length > 0) {
+        for (const s of nonZeroStates) {
+          missingFields.push({
+            field: `operation.${s.op.id}.monthlySalaryPerWorker`,
+            label: `Оклад работника (${pool ? pool.name : s.op.label})`,
+          });
+        }
+      } else if (pool) {
         missingFields.push({
-          field: `operation.${s.op.id}.monthlySalaryPerWorker`,
-          label: `Оклад работника (${pool ? pool.name : s.op.label})`,
+          field: `resourcePool.${pool.id}.monthlySalaryPerWorker`,
+          label: `Оклад работника (${pool.name})`,
         });
       }
       diagnostics.push({
         code: 'MISSING_SALARY',
         severity: 'warning',
-        message: `Не указана полная месячная стоимость штатного работника для «${pool ? pool.name : nonZeroStates[0].op.label}».`,
+        message: `Не указана полная месячная стоимость штатного работника для «${pool ? pool.name : nonZeroStates[0]?.op.label ?? groupKey}».`,
       });
       continue;
     }
 
-    // Determine retention calendar span [spanStart, spanFinish]
+    // Actual work span [spanStart, spanFinish] for this pool's operations
     let spanStart: string | null = null;
     let spanFinish: string | null = null;
     let missingDates = false;
@@ -1225,56 +1440,187 @@ export function calculateMvpScenario(
       }
     }
 
-    if (missingDates || !spanStart || !spanFinish) {
-      costSalaryTotal = null;
-      costSalaryUnallocatedIdle = null;
-      for (const s of nonZeroStates) opAllocatedSalaryMap.set(s.op.id, null);
+    if (missingDates) {
+      markSalaryUnknown(nonZeroStates);
       continue;
     }
 
-    const maxCrews = pool
-      ? Math.max(1, poolMaxSimultaneousCrews.get(pool.id) ?? 1)
-      : Math.max(1, nonZeroStates[0].maxActiveCrews);
-    const crewSize = pool ? pool.crewSize : nonZeroStates[0].crewSize;
-    const headcount = maxCrews * crewSize;
+    // Determine retention window [retentionStart, retentionEnd]
+    let retentionStart: string | null = spanStart;
+    let retentionEnd: string | null = spanFinish;
 
-    const monthFraction = computeProRataMonthFraction(spanStart, spanFinish);
-    const groupSalary = roundMoney(monthlySalary.mul(headcount).mul(monthFraction));
+    if (staffingType === 'permanent_staff') {
+      const retentionMode = pool?.retentionMode ?? 'project_span';
+      if (retentionMode === 'project_span' && workStartDate && workFinishDate) {
+        retentionStart = workStartDate;
+        retentionEnd = workFinishDate;
+        if (pool?.availabilityStart && diffCalendarDays(retentionStart, pool.availabilityStart) > 0) {
+          retentionStart = pool.availabilityStart;
+        }
+        if (pool?.availabilityEnd && diffCalendarDays(pool.availabilityEnd, retentionEnd) > 0) {
+          retentionEnd = pool.availabilityEnd;
+        }
+      }
+    }
+
+    if (!retentionStart || !retentionEnd || diffCalendarDays(retentionStart, retentionEnd) < 0) {
+      for (const s of states) opAllocatedSalaryMap.set(s.op.id, new ExactDecimal(0));
+      continue;
+    }
+
+    const crewSize = pool ? pool.crewSize : nonZeroStates[0].crewSize;
+    const usedCrewsPeak = pool
+      ? poolMaxSimultaneousCrews.get(pool.id) ?? 0
+      : nonZeroStates.length > 0
+        ? Math.max(1, nonZeroStates[0].maxActiveCrews)
+        : 0;
+
+    const totalRetainedCrews =
+      staffingType === 'permanent_staff' && pool
+        ? Math.max(pool.availableCrews, usedCrewsPeak)
+        : usedCrewsPeak;
+
+    if (totalRetainedCrews <= 0) {
+      for (const s of states) opAllocatedSalaryMap.set(s.op.id, new ExactDecimal(0));
+      continue;
+    }
+
+    const unusedCrews =
+      staffingType === 'permanent_staff'
+        ? Math.max(0, totalRetainedCrews - usedCrewsPeak)
+        : 0;
+
+    const retentionMonthFraction = computeProRataMonthFraction(retentionStart, retentionEnd);
+    const groupSalary = roundMoney(
+      monthlySalary.mul(totalRetainedCrews * crewSize).mul(retentionMonthFraction),
+    );
+    const unusedCost =
+      unusedCrews > 0
+        ? roundMoney(monthlySalary.mul(unusedCrews * crewSize).mul(retentionMonthFraction))
+        : new ExactDecimal(0);
+    const mobilizedCost = roundMoney(groupSalary.minus(unusedCost));
+
+    // Split mobilizedCost into productive vs paidIdle by evaluating each calendar day in [retentionStart, retentionEnd]
+    let productiveCost = new ExactDecimal(0);
+    let paidIdleCost = new ExactDecimal(0);
+
+    if (usedCrewsPeak > 0 && mobilizedCost.gt(0)) {
+      const dailyActiveMap = pool ? poolDailyActiveCrews.get(pool.id) : null;
+      const opWorkSet = !pool
+        ? new Set(nonZeroStates.flatMap((s) => s.workDates))
+        : null;
+
+      // Compute active vs idle workdays inside [spanStart, spanFinish] to weight weekends/holidays inside active work span
+      let spanWorkdayActiveCrews = new ExactDecimal(0);
+      let spanWorkdayCapacityCrews = new ExactDecimal(0);
+      if (spanStart && spanFinish) {
+        const spanDays = inclusiveCalendarDays(spanStart, spanFinish);
+        for (let i = 0; i < spanDays; i += 1) {
+          const d = addCalendarDays(spanStart, i);
+          if (!isWorkingDay(d, scenario.workWeekDays, holidaysSet)) continue;
+          const active = dailyActiveMap
+            ? Math.min(usedCrewsPeak, dailyActiveMap.get(d) ?? 0)
+            : opWorkSet?.has(d)
+              ? usedCrewsPeak
+              : 0;
+          spanWorkdayActiveCrews = spanWorkdayActiveCrews.plus(active);
+          spanWorkdayCapacityCrews = spanWorkdayCapacityCrews.plus(usedCrewsPeak);
+        }
+      }
+      const inSpanUtilization = spanWorkdayCapacityCrews.gt(0)
+        ? spanWorkdayActiveCrews.div(spanWorkdayCapacityCrews)
+        : new ExactDecimal(0);
+
+      let prodCrewMonthFrac = new ExactDecimal(0);
+      let totalCrewMonthFrac = new ExactDecimal(0);
+
+      const retDays = inclusiveCalendarDays(retentionStart, retentionEnd);
+      for (let i = 0; i < retDays; i += 1) {
+        const d = addCalendarDays(retentionStart, i);
+        const dt = parseUtcDate(d);
+        const dim = daysInCalendarMonth(dt.getUTCFullYear(), dt.getUTCMonth() + 1);
+        const dayWeight = new ExactDecimal(1).div(dim);
+        totalCrewMonthFrac = totalCrewMonthFrac.plus(dayWeight.mul(usedCrewsPeak));
+
+        const insideActiveSpan =
+          spanStart !== null &&
+          spanFinish !== null &&
+          diffCalendarDays(spanStart, d) >= 0 &&
+          diffCalendarDays(d, spanFinish) >= 0;
+
+        if (!insideActiveSpan) {
+          // Retained outside active work span -> 100% paid idle!
+          continue;
+        }
+
+        if (isWorkingDay(d, scenario.workWeekDays, holidaysSet)) {
+          const active = dailyActiveMap
+            ? Math.min(usedCrewsPeak, dailyActiveMap.get(d) ?? 0)
+            : opWorkSet?.has(d)
+              ? usedCrewsPeak
+              : 0;
+          prodCrewMonthFrac = prodCrewMonthFrac.plus(dayWeight.mul(active));
+        } else {
+          // Normal weekend/holiday inside active assignment span follows active workday utilization ratio
+          prodCrewMonthFrac = prodCrewMonthFrac.plus(
+            dayWeight.mul(usedCrewsPeak).mul(inSpanUtilization),
+          );
+        }
+      }
+
+      if (totalCrewMonthFrac.gt(0)) {
+        productiveCost = roundMoney(
+          mobilizedCost.mul(prodCrewMonthFrac).div(totalCrewMonthFrac),
+        );
+        if (productiveCost.gt(mobilizedCost)) productiveCost = mobilizedCost;
+        paidIdleCost = roundMoney(mobilizedCost.minus(productiveCost));
+      }
+    }
 
     if (costSalaryTotal !== null) {
       costSalaryTotal = costSalaryTotal.plus(groupSalary);
+      if (staffingType === 'permanent_staff' && costSalaryPermanent !== null) {
+        costSalaryPermanent = costSalaryPermanent.plus(groupSalary);
+      } else if (costSalaryTemporary !== null) {
+        costSalaryTemporary = costSalaryTemporary.plus(groupSalary);
+      }
+      if (costSalaryPaidIdle !== null) {
+        costSalaryPaidIdle = costSalaryPaidIdle.plus(paidIdleCost);
+      }
+      if (costSalaryUnusedStaff !== null) {
+        costSalaryUnusedStaff = costSalaryUnusedStaff.plus(unusedCost);
+      }
     }
 
-    // Allocate salary across operations proportionally to productive hours (C04 exact reconciliation)
+    // Allocate productive salary across operations proportionally to productive hours (C04 exact reconciliation)
     let totalProdHours = new ExactDecimal(0);
     for (const s of nonZeroStates) {
       totalProdHours = totalProdHours.plus(s.productiveHoursDone);
     }
 
     let allocatedSum = new ExactDecimal(0);
-    if (totalProdHours.gt(0)) {
+    if (totalProdHours.gt(0) && nonZeroStates.length > 0) {
       for (let i = 0; i < nonZeroStates.length; i += 1) {
         const s = nonZeroStates[i];
         const share =
           i === nonZeroStates.length - 1
-            ? roundMoney(groupSalary.minus(allocatedSum))
-            : roundMoney(groupSalary.mul(s.productiveHoursDone).div(totalProdHours));
+            ? roundMoney(productiveCost.minus(allocatedSum))
+            : roundMoney(productiveCost.mul(s.productiveHoursDone).div(totalProdHours));
         opAllocatedSalaryMap.set(s.op.id, share);
         allocatedSum = allocatedSum.plus(share);
       }
-      const residual = roundMoney(groupSalary.minus(allocatedSum));
-      if (costSalaryUnallocatedIdle !== null) {
-        costSalaryUnallocatedIdle = costSalaryUnallocatedIdle.plus(residual);
-      }
     } else {
       for (const s of nonZeroStates) opAllocatedSalaryMap.set(s.op.id, new ExactDecimal(0));
-      if (costSalaryUnallocatedIdle !== null) {
-        costSalaryUnallocatedIdle = costSalaryUnallocatedIdle.plus(groupSalary);
-      }
     }
 
+    const unallocatedTotalForGroup = roundMoney(groupSalary.minus(allocatedSum));
+    if (costSalaryUnallocatedIdle !== null) {
+      costSalaryUnallocatedIdle = costSalaryUnallocatedIdle.plus(unallocatedTotalForGroup);
+    }
+
+    const typeRu = staffingType === 'permanent_staff' ? 'Постоянный штат' : 'Привлечённый штат';
     assumptions.push(
-      `Штатный ФОТ «${pool ? pool.name : nonZeroStates[0].op.label}»: ${headcount} чел. с ${spanStart} по ${spanFinish} (pro-rata по календарным дням месяцев, без двойного учёта последовательных операций) = ${formatMoneyString(groupSalary)} ₽.`,
+      `${typeRu} «${pool ? pool.name : nonZeroStates[0]?.op.label ?? groupKey}»: ${totalRetainedCrews * crewSize} чел. (${totalRetainedCrews} бриг.) с ${retentionStart} по ${retentionEnd} = ${formatMoneyString(groupSalary)} ₽ (продуктивно ${formatMoneyString(allocatedSum)} ₽, оплачиваемый простой ${formatMoneyString(paidIdleCost)} ₽, незадействованный штат ${formatMoneyString(unusedCost)} ₽).`,
     );
   }
 
@@ -1400,7 +1746,7 @@ export function calculateMvpScenario(
 
     const rw = roundMoney(parseStrictDecimal(op.contractWorkTotal) ?? new ExactDecimal(0));
     const rm =
-      op.supplyMode === 'contractor_supplied'
+      op.supplyMode === 'contractor_supplied' || op.supplyMode === 'mixed'
         ? roundMoney(parseStrictDecimal(op.contractMaterialTotal) ?? new ExactDecimal(0))
         : new ExactDecimal(0);
     const rc = roundMoney(parseStrictDecimal(op.contractCombinedTotal) ?? new ExactDecimal(0));
@@ -1428,7 +1774,10 @@ export function calculateMvpScenario(
     }
 
     const opMissing =
-      op.normPerShift === null || cPiece === null || cSal === null || cMat === null;
+      (st.volume.gt(0) && op.normPerShift === null) ||
+      cPiece === null ||
+      cSal === null ||
+      cMat === null;
     const opStatus: CalculationStatus = opMissing
       ? 'preliminary'
       : !st.done && st.volume.gt(0)
@@ -1494,7 +1843,7 @@ export function calculateMvpScenario(
     const existing = bySectionMap.get(op.section);
     const rw = roundMoney(parseStrictDecimal(op.contractWorkTotal) ?? new ExactDecimal(0));
     const rm =
-      op.supplyMode === 'contractor_supplied'
+      op.supplyMode === 'contractor_supplied' || op.supplyMode === 'mixed'
         ? roundMoney(parseStrictDecimal(op.contractMaterialTotal) ?? new ExactDecimal(0))
         : new ExactDecimal(0);
     const rc = roundMoney(parseStrictDecimal(op.contractCombinedTotal) ?? new ExactDecimal(0));
@@ -1551,22 +1900,48 @@ export function calculateMvpScenario(
     }
   }
 
-  // Allocation conservation audit
+  // F4 & F7: Allocation conservation audit & revenue reconciliation against estimateVersion!
   const allocationAudit = auditAllocations(scenario.operations, options?.estimateVersion);
   if (allocationAudit.unbalancedCount > 0) {
     diagnostics.push({
       code: 'ALLOCATION_IMBALANCE',
       severity: 'warning',
-      message: `Обнаружено расхождение распределения объёмов/сумм сметы по ${allocationAudit.unbalancedCount} строкам.`,
+      message: `Обнаружено расхождение распределения объёмов/сумм сметы по ${allocationAudit.unbalancedCount} строкам (включая полностью пропущенные: ${allocationAudit.unallocatedCount ?? 0}).`,
     });
   }
 
-  // Determine overall status (never green when missing data, preliminary AI norms without confirmation, or missed deadline)
+  let estimateContractTotalDec: ExactDecimalValue | null = null;
+  let revenueReconciliationDiffDec: ExactDecimalValue | null = null;
+  let isRevenueReconciled = true;
+  if (options?.estimateVersion) {
+    estimateContractTotalDec =
+      parseStrictDecimal(allocationAudit.estimateContractTotal ?? null) ??
+      parseStrictDecimal(options.estimateVersion.reconciliation.computedContractTotal) ??
+      new ExactDecimal(0);
+    revenueReconciliationDiffDec = roundMoney(revenueTotal.minus(estimateContractTotalDec));
+    isRevenueReconciled = revenueReconciliationDiffDec.abs().lte(new ExactDecimal('0.05'));
+    if (!isRevenueReconciled) {
+      diagnostics.push({
+        code: 'REVENUE_ESTIMATE_MISMATCH',
+        severity: 'warning',
+        message: `Выручка производственной модели (${formatMoneyString(revenueTotal)} ₽) расходится с договорной суммой сметы (${formatMoneyString(estimateContractTotalDec)} ₽) на ${formatMoneyString(revenueReconciliationDiffDec)} ₽.`,
+      });
+    }
+  }
+
+  // Determine overall status (never green when missing data, preliminary AI norms, unallocated lines, revenue mismatch, or missed deadline)
   const hasUnconfirmedNorms = scenario.operations.some(
-    (o) => o.normSource === 'ai_suggested' || o.normSource === 'missing',
+    (o) =>
+      (parseStrictDecimal(o.volume)?.gt(0) ?? true) &&
+      (o.normSource === 'ai_suggested' || o.normSource === 'missing'),
   );
   const hasMissing =
-    missingFields.length > 0 || costTotal === null || anyUnschedulableOp || hasUnconfirmedNorms;
+    missingFields.length > 0 ||
+    costTotal === null ||
+    anyUnschedulableOp ||
+    hasUnconfirmedNorms ||
+    allocationAudit.unbalancedCount > 0 ||
+    !isRevenueReconciled;
 
   let status: CalculationStatus;
   if (horizonExceeded) {
@@ -1613,12 +1988,14 @@ export function calculateMvpScenario(
       groupRollups,
       milestones: scenario.milestones,
       dailyLoad,
+      monthlyLoadSummary,
       dailyLoadTruncated,
       monthsAxis,
     },
     economics: {
       currency: 'RUB',
       taxBasis: scenario.taxBasis,
+      vatRatePct: normTax.vatRatePct,
       revenueWork: formatMoneyString(revenueWork),
       revenueMaterial: formatMoneyString(revenueMaterial),
       revenueCombined: formatMoneyString(revenueCombined),
@@ -1626,6 +2003,14 @@ export function calculateMvpScenario(
       informationalCustomerMaterial: formatMoneyString(informationalCustomerMaterial),
       costPiecework: costPieceworkTotal !== null ? formatMoneyString(costPieceworkTotal) : null,
       costSalary: costSalaryTotal !== null ? formatMoneyString(costSalaryTotal) : null,
+      costSalaryPermanent:
+        costSalaryPermanent !== null ? formatMoneyString(costSalaryPermanent) : null,
+      costSalaryTemporary:
+        costSalaryTemporary !== null ? formatMoneyString(costSalaryTemporary) : null,
+      costSalaryPaidIdle:
+        costSalaryPaidIdle !== null ? formatMoneyString(costSalaryPaidIdle) : null,
+      costSalaryUnusedStaff:
+        costSalaryUnusedStaff !== null ? formatMoneyString(costSalaryUnusedStaff) : null,
       costSalaryUnallocatedIdle:
         costSalaryUnallocatedIdle !== null ? formatMoneyString(costSalaryUnallocatedIdle) : null,
       costMaterial: costMaterialTotal !== null ? formatMoneyString(costMaterialTotal) : null,
@@ -1649,6 +2034,13 @@ export function calculateMvpScenario(
         requiredContractPrice !== null ? formatMoneyString(requiredContractPrice) : null,
       priceDeltaToTarget:
         priceDeltaToTarget !== null ? formatMoneyString(priceDeltaToTarget) : null,
+      estimateContractTotal:
+        estimateContractTotalDec !== null ? formatMoneyString(estimateContractTotalDec) : null,
+      revenueReconciliationDiff:
+        revenueReconciliationDiffDec !== null
+          ? formatMoneyString(revenueReconciliationDiffDec)
+          : null,
+      isRevenueReconciled,
       bySection: Array.from(bySectionMap.values()),
       roundingRule: MVP_ROUNDING_RULE,
     },

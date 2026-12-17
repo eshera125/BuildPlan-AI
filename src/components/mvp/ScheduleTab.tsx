@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { CalendarDays, Users } from 'lucide-react';
+import { CalendarDays, ChevronLeft, ChevronRight, Users } from 'lucide-react';
 import type { MvpCalculationSnapshot } from '../../shared/mvpContracts';
 import { formatRuDate } from '../../utils/formatters';
 
@@ -27,11 +27,21 @@ function fmtMonth(ym: string): string {
   return `${RU_MONTHS[Number(m) - 1] ?? m} ${y}`;
 }
 
+const DAY_WINDOW_SIZE = 60;
+
 export function ScheduleTab({ snapshot }: ScheduleTabProps) {
   const [viewMode, setViewMode] = useState<'production' | 'contract'>('production');
   const [scale, setScale] = useState<'days' | 'weeks' | 'months'>('days');
+  const [dayOffset, setDayOffset] = useState(0);
+  const [headcountMode, setHeadcountMode] = useState<'daily' | 'monthly'>('daily');
 
   const schedule = snapshot?.schedule ?? null;
+  const totalDays = schedule?.dailyLoad.length ?? 0;
+  const safeOffset = Math.max(0, Math.min(dayOffset, Math.max(0, totalDays - DAY_WINDOW_SIZE)));
+  const pagedDays = useMemo(() => {
+    if (!schedule) return [];
+    return schedule.dailyLoad.slice(safeOffset, safeOffset + DAY_WINDOW_SIZE);
+  }, [schedule, safeOffset]);
 
   const trades = useMemo(() => {
     if (!schedule) return [];
@@ -78,7 +88,7 @@ export function ScheduleTab({ snapshot }: ScheduleTabProps) {
       }
       return cols;
     }
-    return schedule.dailyLoad.slice(0, 60).map((d) => ({
+    return pagedDays.map((d) => ({
       key: d.date,
       label: d.date.slice(8, 10),
       sub: d.date.slice(5, 7),
@@ -86,7 +96,7 @@ export function ScheduleTab({ snapshot }: ScheduleTabProps) {
       isDeadline: schedule.contractualFinishDate === d.date,
       dates: new Set([d.date]),
     }));
-  }, [schedule, scale]);
+  }, [schedule, scale, pagedDays]);
 
   if (!snapshot || !schedule) {
     return (
@@ -97,6 +107,8 @@ export function ScheduleTab({ snapshot }: ScheduleTabProps) {
   }
 
   const maxLoadScale = Math.max(schedule.peakHeadcount, schedule.totalAvailableHeadcount, 1);
+  const monthlySummary = schedule.monthlyLoadSummary ?? [];
+  const hasMultipleDayWindows = totalDays > DAY_WINDOW_SIZE;
 
   return (
     <div className="space-y-8">
@@ -112,7 +124,7 @@ export function ScheduleTab({ snapshot }: ScheduleTabProps) {
               Договорной срок: <span className="font-mono text-slate-800">{formatRuDate(schedule.contractualFinishDate)}</span>
             </span>
             <span aria-hidden="true">·</span>
-            <span>Один снимок для рабочего и договорного видов ({snapshot.id.slice(0, 12)})</span>
+            <span>Горизонт: {totalDays} дн. ({schedule.monthsAxis.length} мес.) · снимок {snapshot.id.slice(0, 12)}</span>
           </div>
         </div>
 
@@ -157,6 +169,37 @@ export function ScheduleTab({ snapshot }: ScheduleTabProps) {
           </div>
         </div>
       </div>
+
+      {/* Period Window Navigation for >60 day projects */}
+      {hasMultipleDayWindows && (scale === 'days' || headcountMode === 'daily') && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-xs">
+          <span className="text-slate-600">
+            Окно по дням:{' '}
+            <strong className="font-mono text-slate-900">
+              {formatRuDate(pagedDays[0]?.date)} – {formatRuDate(pagedDays[pagedDays.length - 1]?.date)}
+            </strong>{' '}
+            (дни {safeOffset + 1}–{Math.min(totalDays, safeOffset + DAY_WINDOW_SIZE)} из {totalDays})
+          </span>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              disabled={safeOffset === 0}
+              onClick={() => setDayOffset(Math.max(0, safeOffset - DAY_WINDOW_SIZE))}
+              className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+            >
+              <ChevronLeft className="h-3.5 w-3.5" /> −60 дн.
+            </button>
+            <button
+              type="button"
+              disabled={safeOffset + DAY_WINDOW_SIZE >= totalDays}
+              onClick={() => setDayOffset(Math.min(Math.max(0, totalDays - DAY_WINDOW_SIZE), safeOffset + DAY_WINDOW_SIZE))}
+              className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+            >
+              +60 дн. <ChevronRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* GANTT CHART */}
       <div className="rounded-xl border border-slate-200 bg-white">
@@ -326,16 +369,36 @@ export function ScheduleTab({ snapshot }: ScheduleTabProps) {
         )}
       </div>
 
-      {/* DAILY PLANNED HEADCOUNT & DEFICIT CHART (Scenario B boundary) */}
+      {/* PLANNED HEADCOUNT & DEFICIT CHART (Daily windowed or Full Multi-Year Monthly) */}
       <div className="rounded-xl border border-slate-200 bg-white p-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <Users className="h-4 w-4 text-blue-700" />
             <h2 className="text-base font-bold text-slate-900">
-              Ежедневная плановая численность и дефицит пулов
+              Плановая численность и дефицит пулов
             </h2>
           </div>
-          <div className="flex flex-wrap items-center gap-4 text-xs text-slate-600">
+          <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600">
+            <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-0.5">
+              <button
+                type="button"
+                onClick={() => setHeadcountMode('daily')}
+                className={`rounded-md px-2.5 py-1 text-[11px] font-medium ${
+                  headcountMode === 'daily' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
+                }`}
+              >
+                По дням (окно)
+              </button>
+              <button
+                type="button"
+                onClick={() => setHeadcountMode('monthly')}
+                className={`rounded-md px-2.5 py-1 text-[11px] font-medium ${
+                  headcountMode === 'monthly' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
+                }`}
+              >
+                По месяцам ({monthlySummary.length})
+              </button>
+            </div>
             <span>
               Пик: <strong className="font-mono text-slate-900">{schedule.peakHeadcount} чел.</strong> (
               {formatRuDate(schedule.peakHeadcountDate)})
@@ -353,41 +416,70 @@ export function ScheduleTab({ snapshot }: ScheduleTabProps) {
         </div>
 
         <p className="mt-1 text-xs text-slate-500">
-          Плановая потребность по уникальным бригадам (без двойного бронирования). Ежедневный фактический табель — следующий релиз после MVP.
+          Плановая потребность по уникальным бригадам (без двойного бронирования) на весь горизонт объекта ({totalDays} дн.).
         </p>
 
-        <div className="mt-4 overflow-x-auto pb-2">
-          <div className="flex min-w-[720px] items-end gap-1 border-b border-slate-200 pt-6" style={{ height: 180 }}>
-            {schedule.dailyLoad.slice(0, 60).map((d) => {
-              const barPct = Math.round((d.totalHeadcount / maxLoadScale) * 100);
-              const defPct = Math.round((d.deficitHeadcount / maxLoadScale) * 100);
-              return (
-                <div
-                  key={d.date}
-                  title={`${formatRuDate(d.date)}: план ${d.totalHeadcount} чел., доступно ${d.availableHeadcount} чел., дефицит ${d.deficitHeadcount} чел.`}
-                  className="flex flex-1 flex-col items-center justify-end"
-                  style={{ height: '100%' }}
-                >
-                  {d.deficitHeadcount > 0 && (
-                    <div
-                      className="w-full rounded-t-sm bg-amber-400"
-                      style={{ height: `${Math.max(4, defPct)}%` }}
-                    />
-                  )}
+        {headcountMode === 'monthly' && monthlySummary.length > 0 ? (
+          <div className="mt-4 overflow-x-auto pb-2">
+            <div className="flex min-w-[600px] items-end gap-2 border-b border-slate-200 pt-6" style={{ height: 180 }}>
+              {monthlySummary.map((m) => {
+                const barPct = Math.round((m.peakHeadcount / maxLoadScale) * 100);
+                return (
                   <div
-                    className={`w-full ${d.deficitHeadcount > 0 ? '' : 'rounded-t-sm'} ${
-                      d.totalHeadcount > 0 ? 'bg-slate-800' : d.isWorkday ? 'bg-slate-100' : 'bg-slate-50'
-                    }`}
-                    style={{ height: `${d.totalHeadcount > 0 ? Math.max(6, barPct) : 2}%` }}
-                  />
-                  <div className="mt-1 font-mono text-[9px] text-slate-400">
-                    {d.date.slice(8, 10)}
+                    key={m.month}
+                    title={`${fmtMonth(m.month)}: пик ${m.peakHeadcount} чел., ср. ${m.avgHeadcount} чел., раб. дней ${m.workDays}, макс. дефицит ${m.maxDeficit} чел.`}
+                    className="flex min-w-[44px] flex-1 flex-col items-center justify-end"
+                    style={{ height: '100%' }}
+                  >
+                    <div className="mb-1 font-mono text-[10px] font-semibold text-slate-700">
+                      {m.peakHeadcount}
+                    </div>
+                    <div
+                      className={`w-full rounded-t-sm ${m.maxDeficit > 0 ? 'bg-amber-500' : 'bg-slate-800'}`}
+                      style={{ height: `${m.peakHeadcount > 0 ? Math.max(6, barPct) : 2}%` }}
+                    />
+                    <div className="mt-1 whitespace-nowrap font-mono text-[10px] text-slate-500">
+                      {fmtMonth(m.month)}
+                    </div>
                   </div>
-                </div>
-              );
-            })}
+                );
+              })}
+            </div>
           </div>
-        </div>
+        ) : (
+          <div className="mt-4 overflow-x-auto pb-2">
+            <div className="flex min-w-[720px] items-end gap-1 border-b border-slate-200 pt-6" style={{ height: 180 }}>
+              {pagedDays.map((d) => {
+                const barPct = Math.round((d.totalHeadcount / maxLoadScale) * 100);
+                const defPct = Math.round((d.deficitHeadcount / maxLoadScale) * 100);
+                return (
+                  <div
+                    key={d.date}
+                    title={`${formatRuDate(d.date)}: план ${d.totalHeadcount} чел., доступно ${d.availableHeadcount} чел., дефицит ${d.deficitHeadcount} чел.`}
+                    className="flex flex-1 flex-col items-center justify-end"
+                    style={{ height: '100%' }}
+                  >
+                    {d.deficitHeadcount > 0 && (
+                      <div
+                        className="w-full rounded-t-sm bg-amber-400"
+                        style={{ height: `${Math.max(4, defPct)}%` }}
+                      />
+                    )}
+                    <div
+                      className={`w-full ${d.deficitHeadcount > 0 ? '' : 'rounded-t-sm'} ${
+                        d.totalHeadcount > 0 ? 'bg-slate-800' : d.isWorkday ? 'bg-slate-100' : 'bg-slate-50'
+                      }`}
+                      style={{ height: `${d.totalHeadcount > 0 ? Math.max(6, barPct) : 2}%` }}
+                    />
+                    <div className="mt-1 font-mono text-[9px] text-slate-400">
+                      {d.date.slice(8, 10)}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         {/* Peak by trade summary */}
         {trades.length > 0 && (

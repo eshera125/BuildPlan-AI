@@ -1,6 +1,7 @@
 import { useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  BookmarkPlus,
   CheckCircle2,
   Download,
   FileSpreadsheet,
@@ -9,6 +10,7 @@ import {
   Percent,
   Sparkles,
   Upload,
+  Zap,
 } from 'lucide-react';
 import type { SupplyMode, TaxBasis } from '../../shared/contracts';
 import type {
@@ -28,10 +30,17 @@ import {
   confirmEstimateImport,
   confirmEstimateVersion,
   createAdjustedPriceVersion,
+  learnCatalogMappings,
+  suggestEstimateStructure,
   updateDraftEstimateLines,
   uploadEstimateWorkbook,
 } from '../../api/mvpClient';
-import { formatDecimalString, formatRuTimestamp, formatRub } from '../../utils/formatters';
+import {
+  formatDecimalString,
+  formatRuTimestamp,
+  formatRub,
+  formatTaxLabel,
+} from '../../utils/formatters';
 
 interface EstimateTabProps {
   project: ProjectRecord;
@@ -42,7 +51,10 @@ interface EstimateTabProps {
   openRouterSettings: OpenRouterPublicSettings;
   onSelectVersion: (versionId: string) => void;
   onWorkspaceChanged: () => Promise<void>;
-  onGenerateScenarioOps: (versionId: string) => Promise<void>;
+  onGenerateScenarioOps: (
+    versionId: string,
+    targetTab?: 'operations' | 'overview' | 'schedule',
+  ) => Promise<void>;
 }
 
 const COLUMN_LABELS: Array<{ key: keyof ColumnMapping; label: string }> = [
@@ -82,9 +94,11 @@ export function EstimateTab({
   const [priceVariant, setPriceVariant] = useState<'primary' | 'was' | 'became'>('primary');
   const [importLabel, setImportLabel] = useState('');
   const [importTaxBasis, setImportTaxBasis] = useState<TaxBasis>(project.taxBasis);
+  const [importVatRatePct, setImportVatRatePct] = useState<string>(project.vatRatePct ?? '20');
   const [importSupplyMode, setImportSupplyMode] = useState<SupplyMode>(project.defaultSupplyMode);
   const [saveProfileName, setSaveProfileName] = useState('');
   const [confirmingImport, setConfirmingImport] = useState(false);
+  const [suggestingStructure, setSuggestingStructure] = useState(false);
 
   const [search, setSearch] = useState('');
   const [selectedLineIds, setSelectedLineIds] = useState<Set<string>>(new Set());
@@ -158,6 +172,34 @@ export function EstimateTab({
     setMapping(structuredClone(prof.columns));
   };
 
+  const handleSuggestStructure = async () => {
+    if (!preview || !activeSheet) return;
+    setSuggestingStructure(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const canUseAi = openRouterSettings.apiKeyConfigured && openRouterSettings.consentGiven;
+      const resp = await suggestEstimateStructure(project.id, {
+        sourceFileId: preview.sourceFile.id,
+        sheetName: activeSheet.name,
+        useOpenRouter: canUseAi,
+      });
+      setHeaderRowIndex(resp.headerRowIndex);
+      setDataStartRowIndex(resp.dataStartRowIndex);
+      setMapping(structuredClone(resp.columns));
+      const warnSuffix = resp.warnings.length > 0 ? ` (${resp.warnings.join('; ')})` : '';
+      setNotice(
+        resp.usedProvider === 'openrouter'
+          ? `Структура таблицы определена через OpenRouter (${resp.model}): заголовок — стр. ${resp.headerRowIndex}, данные — со стр. ${resp.dataStartRowIndex}. Проверьте сопоставление колонок.${warnSuffix}`
+          : `Локальный разбор структуры листа завершён: заголовок — стр. ${resp.headerRowIndex}, данные — со стр. ${resp.dataStartRowIndex}.${warnSuffix}`,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Не удалось определить структуру таблицы.');
+    } finally {
+      setSuggestingStructure(false);
+    }
+  };
+
   const handleConfirmImport = async () => {
     if (!preview || !activeSheet || !mapping) return;
     if (!mapping.description) {
@@ -171,6 +213,7 @@ export function EstimateTab({
         sourceFileId: preview.sourceFile.id,
         label: importLabel.trim() || `Версия импорта (${activeSheet.name})`,
         taxBasis: importTaxBasis,
+        vatRatePct: importTaxBasis === 'without_vat' ? null : importVatRatePct.trim() || '20',
         defaultSupplyMode: importSupplyMode,
         parentVersionId: activeVersion?.id ?? null,
         saveProfileName: saveProfileName.trim() || undefined,
@@ -187,7 +230,7 @@ export function EstimateTab({
       });
       setPreview(null);
       setNotice(
-        `Создана версия сметы v${created.versionNumber} (${created.reconciliation.includedMoneyRows} денежных позиций). Исходный файл защищён (SHA-256: ${preview.sourceFile.sha256.slice(0, 12)}).`,
+        `Создана версия сметы v${created.versionNumber} (${created.reconciliation.includedMoneyRows} денежных позиций, ${formatTaxLabel(created.taxBasis, created.vatRatePct)}). Исходный файл защищён (SHA-256: ${preview.sourceFile.sha256.slice(0, 12)}).`,
       );
       await onWorkspaceChanged();
       onSelectVersion(created.id);
@@ -272,6 +315,77 @@ export function EstimateTab({
       await onWorkspaceChanged();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Не удалось применить классификацию.');
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleLearnCatalog = async () => {
+    if (!activeVersion || !classification) return;
+    const lineById = new Map(activeVersion.lines.map((l) => [l.id, l]));
+    const mappings = classification.items
+      .filter((it) => it.workTypeCode || it.proposedWorkType)
+      .map((it) => {
+        const line = lineById.get(it.lineId);
+        return {
+          description: line?.description ?? it.groupLabel,
+          workTypeCode: it.workTypeCode,
+          newWorkTypeLabel: it.workTypeCode ? null : it.proposedWorkType ?? it.groupLabel,
+          section: it.section || line?.section || 'Общестрой',
+          unit: line?.normalizedUnit || line?.originalUnit || 'шт',
+          normPerShift: it.proposedNormPerShift ?? null,
+          crewSize: it.proposedCrewSize ?? null,
+          pieceRate: it.proposedPieceRate ?? null,
+        };
+      });
+    if (mappings.length === 0 && (!classification.dependencySuggestions || classification.dependencySuggestions.length === 0)) {
+      setError('Нет подтверждаемых сопоставлений или зависимостей для сохранения в справочник.');
+      return;
+    }
+    setIsBusy(true);
+    setError(null);
+    try {
+      const resp = await learnCatalogMappings({
+        mappings,
+        dependencies: classification.dependencySuggestions ?? [],
+      });
+      setNotice(
+        `Справочник пополнен: видов работ +${resp.summary.addedWorkTypes}, синонимов +${resp.summary.addedAliases}, норм +${resp.summary.addedNorms}, ставок +${resp.summary.addedRates}, связей +${resp.summary.addedDeps}.`,
+      );
+      await onWorkspaceChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Не удалось сохранить сопоставления в справочник.');
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleFastTrackCalculate = async () => {
+    if (!activeVersion) return;
+    setIsBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      if (activeVersion.status === 'draft') {
+        const resp = await classifyEstimateVersion(activeVersion.id, { useOpenRouter: false });
+        const byId = new Map(resp.items.map((i) => [i.lineId, i]));
+        const nextLines = activeVersion.lines.map((l) => {
+          const item = byId.get(l.id);
+          if (!item || !item.workTypeCode) return l;
+          return {
+            ...l,
+            rowType: item.rowType,
+            section: item.section || l.section,
+            groupLabel: item.groupLabel,
+            workTypeCode: item.workTypeCode,
+            confidence: item.confidence,
+          };
+        });
+        await updateDraftEstimateLines(activeVersion.id, nextLines);
+      }
+      await onGenerateScenarioOps(activeVersion.id, 'overview');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Ошибка быстрого расчёта объекта.');
     } finally {
       setIsBusy(false);
     }
@@ -532,13 +646,25 @@ export function EstimateTab({
             <div className="flex items-center gap-2">
               <span className="text-slate-600">База НДС:</span>
               <select
-                value={importTaxBasis}
+                value={importTaxBasis === 'with_vat_20' ? 'with_vat' : importTaxBasis}
                 onChange={(e) => setImportTaxBasis(e.target.value as TaxBasis)}
                 className="rounded border border-slate-300 bg-white px-2 py-1 text-xs"
               >
                 <option value="without_vat">Без НДС</option>
-                <option value="with_vat_20">С НДС 20%</option>
+                <option value="with_vat">С НДС</option>
               </select>
+              {importTaxBasis !== 'without_vat' && (
+                <div className="flex items-center gap-1">
+                  <input
+                    type="text"
+                    value={importVatRatePct}
+                    onChange={(e) => setImportVatRatePct(e.target.value)}
+                    className="w-14 rounded border border-slate-300 bg-white px-1.5 py-1 font-mono text-xs"
+                    aria-label="Ставка НДС, %"
+                  />
+                  <span className="text-slate-500">%</span>
+                </div>
+              )}
             </div>
 
             <div className="flex items-center gap-2">
@@ -550,9 +676,25 @@ export function EstimateTab({
               >
                 <option value="contractor_supplied">Подрядчик</option>
                 <option value="customer_supplied">Давальческие</option>
+                <option value="mixed">Смешанное</option>
                 <option value="works_only">Только работы</option>
               </select>
             </div>
+
+            <button
+              type="button"
+              disabled={suggestingStructure}
+              onClick={handleSuggestStructure}
+              title={
+                openRouterSettings.apiKeyConfigured && openRouterSettings.consentGiven
+                  ? 'Отправит до 15 обезличенных строк шапки в OpenRouter для определения колонок'
+                  : 'Выполнит локальное автоопределение структуры шапки и колонок'
+              }
+              className="ml-auto inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-blue-300 bg-blue-50 px-3 py-1.5 text-xs font-medium text-blue-800 hover:bg-blue-100 disabled:opacity-50"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              {suggestingStructure ? 'Анализ шапки…' : 'Определить структуру (ИИ / Авто)'}
+            </button>
           </div>
 
           {/* Column mapping grid */}
@@ -721,8 +863,18 @@ export function EstimateTab({
               </button>
               <button
                 type="button"
-                onClick={() => onGenerateScenarioOps(activeVersion.id)}
-                className="whitespace-nowrap rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800"
+                disabled={isBusy}
+                onClick={handleFastTrackCalculate}
+                className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg bg-blue-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-50"
+              >
+                <Zap className="h-3.5 w-3.5" />
+                Сопоставить и рассчитать
+              </button>
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => onGenerateScenarioOps(activeVersion.id, 'operations')}
+                className="whitespace-nowrap rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
               >
                 Сформировать операции в сценарии
               </button>
@@ -809,16 +961,26 @@ export function EstimateTab({
                   Предложения классификации ({classification.items.length} строк ·{' '}
                   {classification.usedProvider === 'openrouter' ? 'OpenRouter AI' : 'Локальный справочник'})
                 </div>
-                <div className="flex gap-2">
+                <div className="flex flex-wrap gap-2">
                   {activeVersion.status === 'draft' && (
                     <button
                       type="button"
+                      disabled={isBusy}
                       onClick={handleApplyClassificationToDraft}
-                      className="rounded-lg bg-blue-700 px-3 py-1.5 font-semibold text-white hover:bg-blue-800"
+                      className="rounded-lg bg-blue-700 px-3 py-1.5 font-semibold text-white hover:bg-blue-800 disabled:opacity-50"
                     >
                       Применить к черновику
                     </button>
                   )}
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={handleLearnCatalog}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-white px-3 py-1.5 font-medium text-emerald-800 hover:bg-emerald-50 disabled:opacity-50"
+                  >
+                    <BookmarkPlus className="h-3.5 w-3.5" />
+                    Сохранить в справочник
+                  </button>
                   <button
                     type="button"
                     onClick={() => setClassification(null)}
@@ -830,6 +992,20 @@ export function EstimateTab({
               </div>
               {classification.warnings.length > 0 && (
                 <div className="mt-2 text-amber-800">{classification.warnings.join(' · ')}</div>
+              )}
+              {classification.dependencySuggestions && classification.dependencySuggestions.length > 0 && (
+                <div className="mt-2 rounded-md border border-blue-200 bg-white px-3 py-2 text-[11px] text-slate-700">
+                  <span className="font-semibold text-slate-900">
+                    Предложенные технологические связи ({classification.dependencySuggestions.length}):
+                  </span>{' '}
+                  {classification.dependencySuggestions
+                    .slice(0, 6)
+                    .map(
+                      (d) =>
+                        `${d.predecessorWorkTypeCode} → ${d.successorWorkTypeCode}${d.lagDays ? ` (+${d.lagDays} дн.)` : ''}`,
+                    )
+                    .join(' · ')}
+                </div>
               )}
               <div className="mt-3 max-h-48 overflow-auto rounded-lg border border-slate-200 bg-white">
                 <table className="w-full text-left text-xs">
@@ -1087,10 +1263,13 @@ export function EstimateTab({
                             >
                               <option value="contractor_supplied">Подрядчик</option>
                               <option value="customer_supplied">Давальческий</option>
+                              <option value="mixed">Смешанное</option>
                               <option value="works_only">Только работы</option>
                             </select>
                           ) : line.supplyMode === 'customer_supplied' ? (
                             'Давальческий'
+                          ) : line.supplyMode === 'mixed' ? (
+                            'Смешанное'
                           ) : line.supplyMode === 'works_only' ? (
                             'Только работы'
                           ) : (

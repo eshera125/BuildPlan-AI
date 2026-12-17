@@ -18,7 +18,14 @@ import type {
 } from '../../shared/mvpContracts.js';
 import type { OpenRouterRuntimeConfig } from '../ai/openRouterAdapter.js';
 import { calculateMvpScenario } from '../calculation/mvpEngine.js';
+import { generateOperationsFromEstimatePure } from '../calculation/operationGenerator.js';
 import { computeEstimateReconciliation } from '../calculation/scenarioSolver.js';
+import { SqliteMvpStorage } from '../storage/sqliteStorage.js';
+import {
+  type BackupEnvelope,
+  type MvpStorageAdapter,
+  StoragePersistenceError,
+} from '../storage/storageAdapter.js';
 
 export interface PersistedMvpDatabase {
   schemaVersion: number;
@@ -1056,56 +1063,85 @@ function buildSeededDatabase(): PersistedMvpDatabase {
   };
 }
 
+export interface MvpDataStoreOptions {
+  adapter?: MvpStorageAdapter;
+}
+
 export class MvpDataStore {
   private readonly baseDir: string;
   private readonly uploadsDir: string;
-  private readonly dbFilePath: string;
-  private storageMode: 'file' | 'memory' = 'memory';
+  private readonly adapter: MvpStorageAdapter;
   private db: PersistedMvpDatabase;
+  private lastCommittedState: PersistedMvpDatabase;
 
-  constructor(dataDir?: string) {
+  constructor(dataDir?: string, options?: MvpDataStoreOptions) {
     this.baseDir = dataDir?.trim()
       ? path.resolve(dataDir.trim())
       : path.resolve(process.cwd(), 'data');
     this.uploadsDir = path.join(this.baseDir, 'uploads');
-    this.dbFilePath = path.join(this.baseDir, 'mvp_state.json');
+    this.adapter = options?.adapter ?? new SqliteMvpStorage(this.baseDir);
     this.db = buildSeededDatabase();
+    this.lastCommittedState = structuredClone(this.db);
     this.init();
   }
 
   private init(): void {
-    try {
-      fs.mkdirSync(this.baseDir, { recursive: true });
+    if (this.adapter.mode === 'sqlite') {
       fs.mkdirSync(this.uploadsDir, { recursive: true });
-      if (fs.existsSync(this.dbFilePath)) {
-        const raw = fs.readFileSync(this.dbFilePath, 'utf-8');
-        const parsed = JSON.parse(raw) as PersistedMvpDatabase;
-        if (parsed && Array.isArray(parsed.projects) && parsed.catalog) {
-          this.db = parsed;
-        }
-      } else {
-        this.storageMode = 'file';
-        this.persist();
-      }
-      this.storageMode = 'file';
-    } catch {
-      this.storageMode = 'memory';
+    }
+    const loaded = this.adapter.load();
+    if (loaded) {
+      this.db = loaded;
+      this.lastCommittedState = structuredClone(loaded);
+    } else {
+      this.adapter.save(this.db);
+      this.lastCommittedState = structuredClone(this.db);
     }
   }
 
+  /**
+   * Persists current database state atomically through the storage adapter.
+   * On any write error, rolls back the in-memory state to the last committed snapshot
+   * and rethrows StoragePersistenceError (NEVER silently falls back to memory!).
+   */
   persist(): void {
-    if (this.storageMode !== 'file') return;
     try {
-      const tmpPath = `${this.dbFilePath}.tmp`;
-      fs.writeFileSync(tmpPath, JSON.stringify(this.db, null, 2), 'utf-8');
-      fs.renameSync(tmpPath, this.dbFilePath);
-    } catch {
-      this.storageMode = 'memory';
+      this.adapter.save(this.db);
+      this.lastCommittedState = structuredClone(this.db);
+    } catch (err) {
+      this.db = structuredClone(this.lastCommittedState);
+      if (err instanceof StoragePersistenceError) {
+        throw err;
+      }
+      throw new StoragePersistenceError(
+        'STORAGE_WRITE_ERROR',
+        'Ошибка сохранения данных на диск. Изменения отменены.',
+        err,
+      );
     }
   }
 
-  getStorageMode(): 'file' | 'memory' {
-    return this.storageMode;
+  exportBackup(): BackupEnvelope {
+    return this.adapter.exportBackup(this.db);
+  }
+
+  importBackup(envelope: BackupEnvelope): PersistedMvpDatabase {
+    const restored = this.adapter.importBackup(envelope);
+    this.db = restored;
+    this.lastCommittedState = structuredClone(restored);
+    return this.db;
+  }
+
+  close(): void {
+    this.adapter.close();
+  }
+
+  getStorageMode(): 'sqlite' | 'memory' {
+    return this.adapter.mode;
+  }
+
+  getStorageLocation(): string {
+    return this.adapter.location;
   }
 
   getState(): PersistedMvpDatabase {
@@ -1132,7 +1168,7 @@ export class MvpDataStore {
       throw new Error('Недопустимый путь сохранения исходного файла.');
     }
 
-    if (this.storageMode === 'file') {
+    if (this.adapter.mode === 'sqlite') {
       fs.mkdirSync(this.uploadsDir, { recursive: true });
       if (!fs.existsSync(resolvedPath)) {
         fs.writeFileSync(resolvedPath, buffer);
@@ -1150,7 +1186,7 @@ export class MvpDataStore {
       importedAt: new Date().toISOString(),
     };
 
-    // Also keep in-memory fallback map for memory-only test runs
+    // Keep in-memory copy for immediate reads & memory-mode tests
     this.memoryFileBuffers.set(id, Buffer.from(buffer));
     this.db.sourceFiles.unshift(record);
     this.persist();
@@ -1177,176 +1213,25 @@ export class MvpDataStore {
   }
 
   /**
-   * Generate operations from a confirmed/draft EstimateVersion using the catalog (auto-substitution P2).
-   * Groups homogeneous work lines with same workTypeCode + front + unit while preserving 100% conservation!
+   * Generate operations from a confirmed/draft EstimateVersion using the pure Decimal operation generator.
+   * Decoupled from storage (P7 Section 4) and preserves standalone materials, combined supply, and per-front dependencies.
    */
   generateOperationsFromEstimate(
     estimateVersion: EstimateVersion,
     fronts: WorkFront[],
     resourcePools: ResourcePoolRecord[],
-  ): { operations: ScenarioOperation[]; dependencies: OperationDependency[] } {
-    const catalog = this.db.catalog;
-    const workLines = estimateVersion.lines.filter(
-      (l) => l.rowType === 'work' || l.rowType === 'combined',
+  ): {
+    fronts: WorkFront[];
+    operations: ScenarioOperation[];
+    dependencies: OperationDependency[];
+    warnings: string[];
+  } {
+    return generateOperationsFromEstimatePure(
+      estimateVersion,
+      fronts,
+      resourcePools,
+      this.db.catalog,
+      estimateVersion.id,
     );
-    const matLines = estimateVersion.lines.filter((l) => l.rowType === 'material');
-
-    // Group compatible work lines: same section + group/workType + front + normalizedUnit + supplyMode
-    const grouped = new Map<string, EstimateLine[]>();
-    for (const line of workLines) {
-      const groupKey = line.workTypeCode
-        ? `${line.section}|${line.workTypeCode}|${line.front}|${line.normalizedUnit}|${line.supplyMode}`
-        : `single|${line.id}`;
-      const arr = grouped.get(groupKey) ?? [];
-      arr.push(line);
-      grouped.set(groupKey, arr);
-    }
-
-    const frontByName = new Map(fronts.map((f) => [f.name.toLowerCase(), f]));
-    const operations: ScenarioOperation[] = [];
-    const opByWorkTypeCode = new Map<string, string>();
-
-    let idx = 1;
-    for (const groupLines of grouped.values()) {
-      const first = groupLines[0];
-      const wt = first.workTypeCode
-        ? catalog.workTypes.find((w) => w.code === first.workTypeCode) ?? null
-        : null;
-      const norm = wt
-        ? catalog.norms.find((n) => n.workTypeId === wt.id && n.source === 'confirmed') ??
-          catalog.norms.find((n) => n.workTypeId === wt.id) ??
-          null
-        : null;
-      const pool = wt
-        ? resourcePools.find((p) => p.applicableWorkTypeIds.includes(wt.id)) ??
-          resourcePools.find((p) => p.trade === wt.trade) ??
-          null
-        : null;
-      const pieceRateRecord = wt
-        ? catalog.rates.find(
-            (r) => r.targetType === 'work_type' && r.targetId === wt.id && r.rateType === 'piece_per_unit',
-          ) ?? null
-        : null;
-
-      let frontMatch = first.front
-        ? frontByName.get(first.front.toLowerCase()) ??
-          fronts.find((f) => f.name.toLowerCase().includes(first.front.toLowerCase())) ??
-          null
-        : fronts[0] ?? null;
-      if (!frontMatch && fronts.length > 0) frontMatch = fronts[0];
-
-      let totalVol = 0;
-      let totalWork = 0;
-      let totalMat = 0;
-      let totalComb = 0;
-      let infoCustMat = 0;
-
-      const allocations = groupLines.map((l) => {
-        const q = Number(l.quantity ?? 0) || 0;
-        const w = Number(l.workTotal ?? 0) || 0;
-        const m = Number(l.materialTotal ?? 0) || 0;
-        const c = Number(l.combinedTotal ?? 0) || 0;
-        totalVol += q;
-        totalWork += w;
-        if (l.supplyMode === 'customer_supplied') {
-          infoCustMat += m;
-        } else {
-          totalMat += m;
-        }
-        totalComb += c;
-        return {
-          estimateLineId: l.id,
-          quantityShare: l.quantity ?? '0',
-          contractWorkValue: l.workTotal ?? '0.00',
-          contractMaterialValue: l.supplyMode === 'customer_supplied' ? '0.00' : (l.materialTotal ?? '0.00'),
-          contractCombinedValue: l.combinedTotal ?? '0.00',
-          role: l.rowType === 'combined' ? ('combined' as const) : ('work' as const),
-          conversionFactor: '1',
-        };
-      });
-
-      const opId = `op_gen_${crypto.randomUUID().slice(0, 6)}`;
-      if (wt) opByWorkTypeCode.set(wt.code, opId);
-
-      const paymentMode = pool?.paymentMode ?? 'piecework';
-      const internalPieceRate =
-        paymentMode === 'piecework' ? (pieceRateRecord?.amount ?? pool?.defaultPieceRate ?? null) : null;
-
-      operations.push({
-        id: opId,
-        code: groupLines.length === 1 ? first.code || `ОП-${idx}` : `${first.code}+`,
-        section: first.section || wt?.section || 'Общий раздел',
-        groupLabel: first.groupLabel || wt?.label || first.section || 'Группа работ',
-        label:
-          groupLines.length === 1
-            ? first.description
-            : `${wt?.label ?? first.description} (${groupLines.length} поз.)`,
-        workTypeId: wt?.id ?? null,
-        trade: wt?.trade ?? pool?.trade ?? 'Монтажники',
-        frontId: frontMatch?.id ?? null,
-        unit: first.normalizedUnit || first.originalUnit || 'шт',
-        volume: String(Number(totalVol.toFixed(3))),
-        allocations,
-        normPerShift: norm?.quantityPerShift ?? null,
-        normSource: norm ? norm.source : 'missing',
-        crewSize: norm?.crewSize ?? pool?.crewSize ?? 4,
-        shiftHours: norm?.shiftHours ?? '8',
-        efficiencyFactor: '1',
-        maxCrewsByFront: frontMatch?.maxCrews ?? null,
-        resourcePoolId: pool?.id ?? null,
-        assignedCrews: Math.max(1, Math.min(pool?.availableCrews ?? 1, frontMatch?.maxCrews ?? 2)),
-        paymentMode,
-        internalPieceRate,
-        pieceRateSource: internalPieceRate !== null ? 'confirmed' : 'missing',
-        monthlySalaryPerWorker: pool?.monthlySalaryPerWorker ?? null,
-        supplyMode: first.supplyMode,
-        contractWorkTotal: totalWork.toFixed(2),
-        contractMaterialTotal: totalMat.toFixed(2),
-        contractCombinedTotal: totalComb.toFixed(2),
-        informationalCustomerMaterial: infoCustMat > 0 ? infoCustMat.toFixed(2) : null,
-        // Never substitute contract material price as internal purchase cost automatically (C09 / IMPORT_AI.md)!
-        internalMaterialPurchaseCost:
-          first.supplyMode === 'contractor_supplied' && totalMat > 0 ? null : '0.00',
-        materialCostSource:
-          first.supplyMode === 'contractor_supplied' && totalMat > 0 ? 'missing' : 'confirmed',
-        milestoneIds: [],
-        notes:
-          first.supplyMode === 'contractor_supplied' && totalMat > 0
-            ? 'Укажите закупочную себестоимость материалов (цена заказчика не подставляется автоматически)'
-            : '',
-      });
-      idx += 1;
-    }
-
-    // Link standalone customer-supplied materials as informational value onto first matching section op
-    for (const ml of matLines) {
-      const targetOp = operations.find((o) => o.section === ml.section);
-      if (targetOp && ml.supplyMode === 'customer_supplied') {
-        const prev = Number(targetOp.informationalCustomerMaterial ?? 0);
-        const add = Number(ml.materialTotal ?? 0);
-        targetOp.informationalCustomerMaterial = (prev + add).toFixed(2);
-      }
-    }
-
-    // Auto-apply dependency templates from catalog
-    const dependencies: OperationDependency[] = [];
-    for (const dt of catalog.dependencyTemplates) {
-      const predId = opByWorkTypeCode.get(dt.predecessorWorkTypeCode);
-      const succId = opByWorkTypeCode.get(dt.successorWorkTypeCode);
-      if (predId && succId && predId !== succId) {
-        dependencies.push({
-          id: `dep_gen_${crypto.randomUUID().slice(0, 6)}`,
-          predecessorId: predId,
-          successorId: succId,
-          relation: 'FS',
-          lagDays: dt.lagDays,
-          lagCalendar: dt.lagCalendar,
-          source: dt.source,
-          rationale: dt.rationale,
-        });
-      }
-    }
-
-    return { operations, dependencies };
   }
 }

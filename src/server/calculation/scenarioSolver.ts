@@ -17,10 +17,13 @@ import {
   parseStrictDecimal,
   roundMoney,
 } from './decimalUtils.js';
+import { resolveEstimateLineContractMoney } from './estimateFinance.js';
 import { calculateMvpScenario } from './mvpEngine.js';
 
 /**
  * Recompute reconciliation totals for an estimate version from its lines (pure Decimal).
+ * Uses canonical line money resolution so combinedTotal ("Всего") is never double-counted
+ * when workTotal or materialTotal already carries the breakdown (F1/F2/F3).
  */
 export function computeEstimateReconciliation(lines: EstimateLine[]): EstimateReconciliation {
   let includedMoneyRows = 0;
@@ -60,17 +63,14 @@ export function computeEstimateReconciliation(lines: EstimateLine[]): EstimateRe
     }
 
     includedMoneyRows += 1;
-    const w = parseStrictDecimal(line.workTotal) ?? new ExactDecimal(0);
-    const m = parseStrictDecimal(line.materialTotal) ?? new ExactDecimal(0);
-    const c = parseStrictDecimal(line.combinedTotal) ?? new ExactDecimal(0);
-
-    computedWorkTotal = computedWorkTotal.plus(roundMoney(w));
-    if (line.supplyMode === 'customer_supplied') {
-      customerSuppliedInfoTotal = customerSuppliedInfoTotal.plus(roundMoney(m));
-    } else {
-      computedMaterialTotal = computedMaterialTotal.plus(roundMoney(m));
+    const resolved = resolveEstimateLineContractMoney(line);
+    computedWorkTotal = computedWorkTotal.plus(resolved.workRevenue);
+    computedMaterialTotal = computedMaterialTotal.plus(resolved.materialRevenue);
+    computedCombinedTotal = computedCombinedTotal.plus(resolved.combinedRevenue);
+    customerSuppliedInfoTotal = customerSuppliedInfoTotal.plus(resolved.customerSuppliedInfo);
+    if (resolved.combinedMismatchWarning && !line.mismatchWarning) {
+      mismatchCount += 1;
     }
-    computedCombinedTotal = computedCombinedTotal.plus(roundMoney(c));
   }
 
   const computedContractTotal = roundMoney(
@@ -84,7 +84,7 @@ export function computeEstimateReconciliation(lines: EstimateLine[]): EstimateRe
   }
   if (mismatchCount > 0) {
     warnings.push(
-      `По ${mismatchCount} строкам произведение Объём × Расценка отличается от указанной суммы.`,
+      `По ${mismatchCount} строкам обнаружено расхождение сумм (Объём × Расценка или колонка «Всего» ≠ Работы + Материалы).`,
     );
   }
 
@@ -232,6 +232,7 @@ export function createAdjustedEstimateVersion(
       request.comment?.trim() ||
       `Корректировка выбранных позиций (${eligibleLines.length} шт.): ${request.mode === 'target_delta' ? `${formatMoneyString(totalTargetDelta)} ₽` : `${request.value}%`}.`,
     taxBasis: parent.taxBasis,
+    vatRatePct: parent.vatRatePct,
     profileSnapshot: parent.profileSnapshot ? structuredClone(parent.profileSnapshot) : null,
     lines: newLines,
     reconciliation,
@@ -249,34 +250,122 @@ export function createAdjustedEstimateVersion(
 }
 
 /**
- * P4 Scenario Explorer: enumerates bounded crew combinations across resource pools,
+ * P4/P7 Scenario Explorer: builds a smart bounded candidate set (current baseline, proportional steps,
+ * single-pool bottleneck increments, and grid combinations across pools and optional work weeks),
  * runs the exact deterministic calculation engine on each candidate, and ranks feasible variants.
  * Never promises global mathematical optimality (per CALCULATIONS.md §3 & ADR-007).
+ * Never marks a variant economically feasible when costTotal or marginPct is unknown (F5).
  */
 export function exploreScenarioVariants(
   baseScenario: ScenarioRecord,
   request: ScenarioExploreRequest,
 ): ScenarioExploreResponse {
-  const maxVariants = Math.min(Math.max(request.maxVariants ?? 48, 1), 100);
-  const activeBounds = request.poolBounds.filter((b) =>
-    baseScenario.resourcePools.some((p) => p.id === b.poolId),
-  );
+  const maxVariants = Math.min(Math.max(request.maxVariants ?? 48, 1), 120);
+  const activeBounds = request.poolBounds
+    .filter((b) => baseScenario.resourcePools.some((p) => p.id === b.poolId))
+    .map((b) => {
+      const minC = Math.max(1, Math.min(b.minCrews, b.maxCrews));
+      const maxC = Math.max(minC, Math.min(b.maxCrews, minC + 10));
+      return { poolId: b.poolId, minCrews: minC, maxCrews: maxC };
+    });
 
-  // Build Cartesian combinations up to maxVariants
-  const combinations: Array<Record<string, number>> = [{}];
-  for (const bound of activeBounds) {
-    const minC = Math.max(1, Math.min(bound.minCrews, bound.maxCrews));
-    const maxC = Math.max(minC, Math.min(bound.maxCrews, minC + 8));
-    const nextCombos: Array<Record<string, number>> = [];
-    for (const combo of combinations) {
-      for (let c = minC; c <= maxC; c += 1) {
-        nextCombos.push({ ...combo, [bound.poolId]: c });
-        if (nextCombos.length >= maxVariants) break;
-      }
-      if (nextCombos.length >= maxVariants) break;
+  const workWeeks: Array<5 | 6 | 7> =
+    request.allowedWorkWeeks && request.allowedWorkWeeks.length > 0
+      ? Array.from(new Set(request.allowedWorkWeeks))
+      : [baseScenario.workWeekDays];
+
+  // Build diverse deterministic candidate configurations (avoids starving later pools when maxVariants is hit)
+  const candidateConfigs: Array<{ poolCrews: Record<string, number>; workWeekDays: 5 | 6 | 7 }> = [];
+  const seenKeys = new Set<string>();
+
+  const addConfig = (poolCrews: Record<string, number>, ww: 5 | 6 | 7) => {
+    if (candidateConfigs.length >= maxVariants) return;
+    const key =
+      `${ww}|` +
+      activeBounds.map((b) => `${b.poolId}:${poolCrews[b.poolId] ?? b.minCrews}`).join(',');
+    if (seenKeys.has(key)) return;
+    seenKeys.add(key);
+    candidateConfigs.push({ poolCrews: { ...poolCrews }, workWeekDays: ww });
+  };
+
+  if (activeBounds.length === 0) {
+    for (const ww of workWeeks) addConfig({}, ww);
+  } else {
+    // 1. Key anchor profiles: all-min, current-clamped, all-mid, all-max across allowed workweeks
+    const minProfile: Record<string, number> = {};
+    const curProfile: Record<string, number> = {};
+    const midProfile: Record<string, number> = {};
+    const maxProfile: Record<string, number> = {};
+
+    for (const b of activeBounds) {
+      const pool = baseScenario.resourcePools.find((p) => p.id === b.poolId);
+      const cur = Math.max(b.minCrews, Math.min(b.maxCrews, pool?.availableCrews ?? b.minCrews));
+      minProfile[b.poolId] = b.minCrews;
+      curProfile[b.poolId] = cur;
+      midProfile[b.poolId] = Math.round((b.minCrews + b.maxCrews) / 2);
+      maxProfile[b.poolId] = b.maxCrews;
     }
-    combinations.length = 0;
-    combinations.push(...nextCombos);
+
+    for (const ww of workWeeks) {
+      addConfig(curProfile, ww);
+      addConfig(minProfile, ww);
+      addConfig(midProfile, ww);
+      addConfig(maxProfile, ww);
+    }
+
+    // 2. Single-pool sweeps from current and min profiles (ensures every pool gets explored independently!)
+    for (const ww of workWeeks) {
+      for (const b of activeBounds) {
+        for (let c = b.minCrews; c <= b.maxCrews; c += 1) {
+          addConfig({ ...curProfile, [b.poolId]: c }, ww);
+          addConfig({ ...minProfile, [b.poolId]: c }, ww);
+        }
+      }
+    }
+
+    // 3. Stratified Cartesian combinations over endpoints/midpoints, then full grid until maxVariants
+    const totalCartesian = activeBounds.reduce(
+      (acc, b) => acc * (b.maxCrews - b.minCrews + 1),
+      1,
+    );
+
+    const buildGrid = (valuePicker: (b: (typeof activeBounds)[number]) => number[]) => {
+      let combos: Array<Record<string, number>> = [{}];
+      for (const b of activeBounds) {
+        const vals = valuePicker(b);
+        const next: Array<Record<string, number>> = [];
+        for (const combo of combos) {
+          for (const v of vals) {
+            next.push({ ...combo, [b.poolId]: v });
+            if (next.length >= maxVariants * 2) break;
+          }
+          if (next.length >= maxVariants * 2) break;
+        }
+        combos = next;
+      }
+      for (const ww of workWeeks) {
+        for (const combo of combos) {
+          addConfig(combo, ww);
+          if (candidateConfigs.length >= maxVariants) return;
+        }
+      }
+    };
+
+    if (totalCartesian * workWeeks.length <= maxVariants) {
+      buildGrid((b) =>
+        Array.from({ length: b.maxCrews - b.minCrews + 1 }, (_, i) => b.minCrews + i),
+      );
+    } else {
+      // Sample 3 levels per pool first (min, mid, max), then fill remaining budget
+      buildGrid((b) =>
+        Array.from(
+          new Set([b.minCrews, Math.round((b.minCrews + b.maxCrews) / 2), b.maxCrews]),
+        ),
+      );
+      buildGrid((b) =>
+        Array.from({ length: b.maxCrews - b.minCrews + 1 }, (_, i) => b.minCrews + i),
+      );
+    }
   }
 
   const targetFinishDate = request.targetFinishDate ?? baseScenario.contractualFinishDate;
@@ -284,15 +373,16 @@ export function exploreScenarioVariants(
   const maxCost = parseStrictDecimal(request.maxCostTotal ?? null);
   const poolNameById = new Map(baseScenario.resourcePools.map((p) => [p.id, p.name]));
 
-  const candidates: ScenarioVariantCandidate[] = combinations.map((poolCrews, idx) => {
+  const candidates: ScenarioVariantCandidate[] = candidateConfigs.map(({ poolCrews, workWeekDays }, idx) => {
     const trial: ScenarioRecord = structuredClone(baseScenario);
     trial.contractualFinishDate = targetFinishDate;
+    trial.workWeekDays = workWeekDays;
     for (const pool of trial.resourcePools) {
       if (poolCrews[pool.id] !== undefined) {
         pool.availableCrews = poolCrews[pool.id];
       }
     }
-    // Match operation assignedCrews to pool availability if pool was scaled up/down
+    // Scale operation assignedCrews cleanly to pool availability
     for (const op of trial.operations) {
       if (op.resourcePoolId && poolCrews[op.resourcePoolId] !== undefined) {
         op.assignedCrews = poolCrews[op.resourcePoolId];
@@ -314,35 +404,50 @@ export function exploreScenarioVariants(
     if (request.mode === 'fixed_deadline') {
       meetsTarget = deadlineOk === true && snap.status !== 'invalid';
       if (meetsTarget) {
-        reason = `Укладывается в срок (${finish}) с себестоимостью ${snap.economics.costTotal ?? '—'} ₽`;
+        reason =
+          costVal !== null
+            ? `Укладывается в срок (${finish}) с себестоимостью ${snap.economics.costTotal} ₽`
+            : `Укладывается в срок (${finish}), но себестоимость неполная (требует ввода затрат)`;
       } else if (delay !== null && delay > 0) {
         reason = `Просрочка ${delay} кал. дн. (ограничение фронта/зависимостей или нехватка бригад)`;
       } else {
         reason = 'Недостаточно данных для подтверждения срока';
       }
     } else if (request.mode === 'fixed_budget') {
-      const marginOk = targetMargin !== null && marginVal !== null ? marginVal.gte(targetMargin) : true;
-      const costOk = maxCost !== null && costVal !== null ? costVal.lte(maxCost) : true;
-      meetsTarget = marginOk && costOk && snap.status !== 'invalid';
-      if (meetsTarget) {
-        reason = `Укладывается в экономическую цель (маржа ${snap.economics.marginPct ?? '—'}%, окончание ${finish ?? '—'})`;
+      // F5: STRICT — NEVER treat unknown cost or unknown margin as economically feasible!
+      const economicsKnown = costVal !== null && marginVal !== null;
+      if (!economicsKnown || snap.status === 'invalid') {
+        meetsTarget = false;
+        reason = 'Недостаточно данных по себестоимости/марже — вариант нельзя признать экономически допустимым';
       } else {
-        reason = `Не достигает целевой маржи/бюджета (маржа ${snap.economics.marginPct ?? '—'}%)`;
+        const marginOk = targetMargin !== null ? marginVal.gte(targetMargin) : true;
+        const costOk = maxCost !== null ? costVal.lte(maxCost) : true;
+        meetsTarget = marginOk && costOk;
+        if (meetsTarget) {
+          reason = `Укладывается в экономическую цель (маржа ${snap.economics.marginPct}%, окончание ${finish ?? '—'})`;
+        } else {
+          reason = `Не достигает целевой маржи/бюджета (маржа ${snap.economics.marginPct}%, себестоимость ${snap.economics.costTotal} ₽)`;
+        }
       }
     } else {
       meetsTarget = snap.status === 'complete';
-      reason = `Окончание ${finish ?? '—'}, прибыль ${snap.economics.profit ?? '—'} ₽`;
+      reason =
+        snap.status === 'complete'
+          ? `Окончание ${finish ?? '—'}, прибыль ${snap.economics.profit ?? '—'} ₽`
+          : `Расчёт неполный или нарушены ограничения (${snap.statusLabel})`;
     }
 
-    const poolSummary = Object.entries(poolCrews)
+    const poolSummaryBase = Object.entries(poolCrews)
       .map(([pid, cnt]) => `${poolNameById.get(pid) ?? pid}: ${cnt} бриг.`)
       .join(' · ');
+    const weekSuffix = workWeeks.length > 1 ? ` · ${workWeekDays} дн/нед` : '';
 
     return {
       id: `var_${idx + 1}`,
       label: `Вариант ${idx + 1}`,
       poolCrews,
-      poolSummary: poolSummary || 'Текущий состав пулов',
+      workWeekDays,
+      poolSummary: (poolSummaryBase || 'Текущий состав пулов') + weekSuffix,
       status: snap.status,
       workFinishDate: finish,
       calendarDelayDays: delay,
@@ -361,7 +466,6 @@ export function exploreScenarioVariants(
   candidates.sort((a, b) => {
     if (a.meetsTarget !== b.meetsTarget) return a.meetsTarget ? -1 : 1;
     if (request.mode === 'fixed_deadline') {
-      // Feasible: lowest cost, then earliest finish. Infeasible: smallest delay, then lowest cost
       if (a.meetsTarget) {
         const ca = parseStrictDecimal(a.costTotal) ?? new ExactDecimal('999999999999');
         const cb = parseStrictDecimal(b.costTotal) ?? new ExactDecimal('999999999999');
@@ -372,7 +476,6 @@ export function exploreScenarioVariants(
       const db = b.calendarDelayDays ?? 99999;
       if (da !== db) return da - db;
     } else if (request.mode === 'fixed_budget') {
-      // Earliest finish, then highest profit
       if (a.workFinishDate && b.workFinishDate) {
         const df = diffCalendarDays(b.workFinishDate, a.workFinishDate);
         if (df !== 0) return df;
@@ -394,6 +497,6 @@ export function exploreScenarioVariants(
     bestCandidate: candidates[0] ?? null,
     candidates,
     disclaimer:
-      'Результат выбран среди проверенных допустимых вариантов в заданных границах пулов. Эвристический перебор не гарантирует глобальную математическую оптимальность.',
+      'Результат выбран среди проверенных допустимых вариантов в заданных границах пулов и графиков работы. Эвристический перебор не гарантирует глобальную математическую оптимальность.',
   };
 }

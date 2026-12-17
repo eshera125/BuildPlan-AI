@@ -3,6 +3,7 @@ import type {
   DiagnosticMessage,
   MissingFieldInfo,
   PaymentMode,
+  StaffingType,
   SupplyMode,
   TaxBasis,
   WorkWeekMode,
@@ -45,6 +46,7 @@ export interface ProjectRecord {
   contractorName: string;
   currency: 'RUB';
   taxBasis: TaxBasis;
+  vatRatePct?: string;
   defaultSupplyMode: SupplyMode;
   plannedStartDate: string;
   contractualFinishDate: string | null;
@@ -203,6 +205,7 @@ export interface EstimateVersion {
   label: string;
   comment: string;
   taxBasis: TaxBasis;
+  vatRatePct?: string;
   profileSnapshot: Omit<ImportProfile, 'id' | 'createdAt'> | null;
   lines: EstimateLine[];
   reconciliation: EstimateReconciliation;
@@ -249,6 +252,10 @@ export interface ResourcePoolRecord {
   trade: string;
   crewSize: number;
   paymentMode: PaymentMode;
+  /** Distinguishes permanent staff retained across the project, temporary mobilized staff, and piecework */
+  staffingType?: StaffingType;
+  /** For permanent staff: 'project_span' (default) retains across full project; 'assigned_span' retains only across pool's assigned ops */
+  retentionMode?: 'project_span' | 'assigned_span';
   availableCrews: number;
   monthlySalaryPerWorker: string | null;
   defaultPieceRate: string | null;
@@ -299,6 +306,8 @@ export interface WorkFront {
   code: string;
   name: string;
   releaseDate: string | null;
+  availableUntil?: string | null;
+  blockedPeriods?: Array<{ startDate: string; endDate: string; reason?: string }>;
   maxCrews: number | null;
   zone: string;
   notes: string;
@@ -382,6 +391,7 @@ export interface ScenarioRecord {
   workWeekDays: WorkWeekMode;
   holidays: string[];
   taxBasis: TaxBasis;
+  vatRatePct?: string;
   fixedOverhead: string;
   monthlyOverhead: string;
   otherDirectCost: string;
@@ -475,6 +485,15 @@ export interface DailyProjectLoad {
   activeOperationIds: string[];
 }
 
+export interface MonthlyProjectLoadSummary {
+  month: string;
+  workDays: number;
+  peakHeadcount: number;
+  avgHeadcount: string;
+  maxDeficit: number;
+  byTradePeak: Record<string, number>;
+}
+
 export interface MvpScheduleSnapshot {
   plannedStartDate: string;
   workStartDate: string | null;
@@ -494,6 +513,7 @@ export interface MvpScheduleSnapshot {
   groupRollups: GroupScheduleRollup[];
   milestones: Milestone[];
   dailyLoad: DailyProjectLoad[];
+  monthlyLoadSummary?: MonthlyProjectLoadSummary[];
   dailyLoadTruncated: boolean;
   monthsAxis: string[]; // ['2027-02', '2027-03', ...]
 }
@@ -513,6 +533,7 @@ export interface SectionEconomicsSummary {
 export interface MvpEconomicsSnapshot {
   currency: 'RUB';
   taxBasis: TaxBasis;
+  vatRatePct?: string;
   revenueWork: string;
   revenueMaterial: string;
   revenueCombined: string;
@@ -520,6 +541,10 @@ export interface MvpEconomicsSnapshot {
   informationalCustomerMaterial: string;
   costPiecework: string | null;
   costSalary: string | null;
+  costSalaryPermanent?: string | null;
+  costSalaryTemporary?: string | null;
+  costSalaryPaidIdle?: string | null;
+  costSalaryUnusedStaff?: string | null;
   costSalaryUnallocatedIdle: string | null;
   costMaterial: string | null;
   costOverheadFixed: string;
@@ -536,6 +561,9 @@ export interface MvpEconomicsSnapshot {
   markupPct: string | null;
   requiredContractPrice: string | null;
   priceDeltaToTarget: string | null;
+  estimateContractTotal?: string | null;
+  revenueReconciliationDiff?: string | null;
+  isRevenueReconciled?: boolean;
   bySection: SectionEconomicsSummary[];
   roundingRule: string;
 }
@@ -548,6 +576,7 @@ export interface AllocationAuditItem {
   expectedValue: string;
   allocatedValue: string;
   isBalanced: boolean;
+  status?: 'balanced' | 'unallocated' | 'imbalanced';
 }
 
 export interface MvpCalculationSnapshot {
@@ -570,6 +599,10 @@ export interface MvpCalculationSnapshot {
   allocationAudit: {
     checkedLines: number;
     unbalancedCount: number;
+    unallocatedCount?: number;
+    estimateContractTotal?: string | null;
+    allocatedContractTotal?: string | null;
+    isRevenueReconciled?: boolean;
     items: AllocationAuditItem[];
   };
 }
@@ -597,6 +630,7 @@ export interface ScenarioExploreRequest {
   targetMarginPct?: string | null;
   maxCostTotal?: string | null;
   poolBounds: PoolSearchBound[];
+  allowedWorkWeeks?: WorkWeekMode[];
   maxVariants?: number;
 }
 
@@ -604,6 +638,7 @@ export interface ScenarioVariantCandidate {
   id: string;
   label: string;
   poolCrews: Record<string, number>;
+  workWeekDays?: WorkWeekMode;
   poolSummary: string;
   status: CalculationStatus;
   workFinishDate: string | null;
@@ -692,17 +727,52 @@ export interface AiClassificationItem {
   normId: string | null;
   proposedNormPerShift: string | null;
   proposedCrewSize: number | null;
+  proposedPieceRate?: string | null;
+  proposedOperationLabel?: string | null;
+  confirmationStatus?: 'confirmed' | 'unconfirmed_proposal';
   confidence: 'high' | 'medium' | 'low';
   rationale: string;
   needsReview: boolean;
   source: 'catalog_rule' | 'openrouter_ai';
 }
 
+export interface AiDependencySuggestion {
+  predecessorWorkTypeCode: string;
+  successorWorkTypeCode: string;
+  lagDays: number;
+  lagCalendar: LagCalendarMode;
+  rationale: string;
+  source: 'catalog_rule' | 'openrouter_ai';
+}
+
+export interface AiGroupingSuggestion {
+  groupLabel: string;
+  section: string;
+  lineIds: string[];
+  rationale: string;
+  source: 'catalog_rule' | 'openrouter_ai';
+}
+
 export interface AiClassificationResponse {
   usedProvider: 'local_catalog' | 'openrouter';
   model: string | null;
+  batchesProcessed?: number;
   items: AiClassificationItem[];
+  dependencySuggestions?: AiDependencySuggestion[];
+  groupingSuggestions?: AiGroupingSuggestion[];
   unmatchedLineIds: string[];
+  warnings: string[];
+}
+
+export interface AiStructureSuggestionResponse {
+  usedProvider: 'local_heuristic' | 'openrouter';
+  model: string | null;
+  sheetName: string;
+  headerRowIndex: number;
+  dataStartRowIndex: number;
+  columns: ColumnMapping;
+  confidence: 'high' | 'medium' | 'low';
+  rationale: string;
   warnings: string[];
 }
 
@@ -713,7 +783,8 @@ export interface MvpBootstrapResponse {
   importProfiles: ImportProfile[];
   openRouterSettings: OpenRouterPublicSettings;
   engineVersion: string;
-  storageMode: 'file' | 'memory';
+  storageMode: 'sqlite' | 'file' | 'memory';
+  runtimeEnvironment?: 'local' | 'cloud_preview';
 }
 
 export interface ProjectWorkspaceResponse {

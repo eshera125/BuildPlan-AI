@@ -1,6 +1,6 @@
 import { useState } from 'react';
-import { CheckCircle2, Compass, Copy, ShieldCheck, Trash2 } from 'lucide-react';
-import type { WorkWeekMode } from '../../shared/contracts';
+import { CheckCircle2, Compass, Copy, Lock, ShieldCheck, Trash2 } from 'lucide-react';
+import type { PaymentMode, StaffingType, TaxBasis, WorkWeekMode } from '../../shared/contracts';
 import type {
   BaselineRecord,
   ScenarioExploreResponse,
@@ -9,7 +9,7 @@ import type {
   ScenarioVariantCandidate,
 } from '../../shared/mvpContracts';
 import { exploreScenario } from '../../api/mvpClient';
-import { formatPct, formatRuDate, formatRub } from '../../utils/formatters';
+import { formatPct, formatRuDate, formatRub, formatTaxLabel } from '../../utils/formatters';
 
 interface EconomicsScenariosTabProps {
   scenarios: ScenarioRecord[];
@@ -19,6 +19,7 @@ interface EconomicsScenariosTabProps {
   onSelectScenario: (scenarioId: string) => void;
   onUpdateScenario: (patch: Partial<ScenarioRecord>) => void;
   onCloneScenario: (name: string) => Promise<void>;
+  onFreezeScenario: (scenarioId: string) => Promise<void>;
   onDeleteScenario: (scenarioId: string) => Promise<void>;
   onApproveBaseline: (title: string, confirmPreliminary: boolean) => Promise<void>;
 }
@@ -31,6 +32,7 @@ export function EconomicsScenariosTab({
   onSelectScenario,
   onUpdateScenario,
   onCloneScenario,
+  onFreezeScenario,
   onDeleteScenario,
   onApproveBaseline,
 }: EconomicsScenariosTabProps) {
@@ -42,25 +44,40 @@ export function EconomicsScenariosTab({
     activeScenario.contractualFinishDate ?? '2027-03-19',
   );
   const [exploreTargetMargin, setExploreTargetMargin] = useState(activeScenario.targetMarginPct);
+  const [exploreWorkWeeks, setExploreWorkWeeks] = useState(false);
   const [exploreResult, setExploreResult] = useState<ScenarioExploreResponse | null>(null);
   const [exploring, setExploring] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const snap = activeScenario.latestSnapshot;
+  const isFrozen = activeScenario.isFrozen;
+  const taxLabel = formatTaxLabel(activeScenario.taxBasis, activeScenario.vatRatePct);
 
   const updatePoolCrews = (poolId: string, deltaOrValue: number, isAbsolute = false) => {
+    if (isFrozen) return;
     const nextPools = activeScenario.resourcePools.map((p) => {
       if (p.id !== poolId) return p;
       const nextVal = isAbsolute ? deltaOrValue : p.availableCrews + deltaOrValue;
       return { ...p, availableCrews: Math.max(0, Math.min(20, nextVal)) };
     });
     const targetPool = nextPools.find((p) => p.id === poolId);
-    // Keep operation assignedCrews in sync when scaling pool up/down interactively
     const nextOps = activeScenario.operations.map((o) =>
       o.resourcePoolId === poolId && targetPool && targetPool.availableCrews >= 1
         ? { ...o, assignedCrews: targetPool.availableCrews }
         : o,
+    );
+    onUpdateScenario({ resourcePools: nextPools, operations: nextOps });
+  };
+
+  const updatePoolStaffingType = (poolId: string, staffingType: StaffingType) => {
+    if (isFrozen) return;
+    const paymentMode: PaymentMode = staffingType === 'piecework' ? 'piecework' : 'salary';
+    const nextPools = activeScenario.resourcePools.map((p) =>
+      p.id === poolId ? { ...p, staffingType, paymentMode } : p,
+    );
+    const nextOps = activeScenario.operations.map((o) =>
+      o.resourcePoolId === poolId ? { ...o, paymentMode } : o,
     );
     onUpdateScenario({ resourcePools: nextPools, operations: nextOps });
   };
@@ -79,7 +96,8 @@ export function EconomicsScenariosTab({
         targetFinishDate: exploreTargetDate || null,
         targetMarginPct: exploreTargetMargin || null,
         poolBounds,
-        maxVariants: 48,
+        allowedWorkWeeks: exploreWorkWeeks ? [5, 6, 7] : undefined,
+        maxVariants: 64,
       });
       setExploreResult(res);
     } catch (err) {
@@ -90,6 +108,10 @@ export function EconomicsScenariosTab({
   };
 
   const applyCandidate = (cand: ScenarioVariantCandidate) => {
+    if (isFrozen) {
+      setError('Сценарий зафиксирован — клонируйте его, чтобы применить новый состав бригад.');
+      return;
+    }
     const nextPools = activeScenario.resourcePools.map((p) =>
       cand.poolCrews[p.id] !== undefined ? { ...p, availableCrews: cand.poolCrews[p.id] } : p,
     );
@@ -98,7 +120,11 @@ export function EconomicsScenariosTab({
         ? { ...o, assignedCrews: cand.poolCrews[o.resourcePoolId] }
         : o,
     );
-    onUpdateScenario({ resourcePools: nextPools, operations: nextOps });
+    onUpdateScenario({
+      resourcePools: nextPools,
+      operations: nextOps,
+      workWeekDays: cand.workWeekDays ?? activeScenario.workWeekDays,
+    });
     setNotice(`Применён состав пулов из варианта «${cand.label}» (${cand.poolSummary}).`);
   };
 
@@ -113,17 +139,31 @@ export function EconomicsScenariosTab({
     }
   };
 
+  const handleFreeze = async () => {
+    setError(null);
+    setNotice(null);
+    try {
+      await onFreezeScenario(activeScenario.id);
+      setNotice('Сценарий зафиксирован (только чтение). Дальнейшие расчёты выполняются через клонирование.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Не удалось зафиксировать сценарий.');
+    }
+  };
+
+  const targetMarginNum = Math.max(0, Math.min(60, Number(activeScenario.targetMarginPct) || 0));
+  const reserveNum = Math.max(0, Math.min(30, Number(activeScenario.reservePct) || 0));
+
   return (
     <div className="space-y-8">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold text-slate-900">Экономика, рычаги и сравнение сценариев</h1>
           <p className="mt-1 text-sm text-slate-600">
-            Мгновенный локальный пересчёт без ИИ при изменении бригад, графика, накладных и целевой маржи.
+            Мгновенный локальный пересчёт без ИИ при изменении бригад, типа занятости, графика, НДС и целевой маржи.
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <input
             type="text"
             value={cloneName}
@@ -142,8 +182,26 @@ export function EconomicsScenariosTab({
             <Copy className="h-3.5 w-3.5" />
             Клонировать сценарий
           </button>
+          {!isFrozen && (
+            <button
+              type="button"
+              onClick={() => void handleFreeze()}
+              className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              <Lock className="h-3.5 w-3.5" />
+              Зафиксировать
+            </button>
+          )}
         </div>
       </div>
+
+      {isFrozen && (
+        <div className="flex items-center justify-between rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
+          <span>
+            <strong>Сценарий зафиксирован (неизменяем).</strong> Чтобы менять бригады и параметры, нажмите «Клонировать сценарий».
+          </span>
+        </div>
+      )}
 
       {notice && (
         <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs text-emerald-900">
@@ -167,51 +225,82 @@ export function EconomicsScenariosTab({
             )}
           </div>
 
-          {/* Resource pools quick +/- controls */}
-          <div className="space-y-2.5">
-            <div className="text-xs font-semibold text-slate-700">Доступные бригады по пулам</div>
-            {activeScenario.resourcePools.map((pool) => (
-              <div
-                key={pool.id}
-                className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 px-3 py-2 text-xs"
-              >
-                <div>
-                  <div className="font-semibold text-slate-900">{pool.name}</div>
-                  <div className="text-[11px] text-slate-500">
-                    {pool.crewSize} чел./бриг. ·{' '}
-                    {pool.paymentMode === 'salary'
-                      ? `Штат ${pool.monthlySalaryPerWorker ?? '—'} ₽/мес`
-                      : 'Сдельная оплата'}
+          {/* Resource pools quick sliders + +/- controls + staffingType */}
+          <div className="space-y-3">
+            <div className="text-xs font-semibold text-slate-700">Доступные бригады и тип занятости</div>
+            {activeScenario.resourcePools.map((pool) => {
+              const effStaffing: StaffingType =
+                pool.staffingType ?? (pool.paymentMode === 'salary' ? 'permanent_staff' : 'piecework');
+              return (
+                <div
+                  key={pool.id}
+                  className="space-y-2 rounded-lg border border-slate-200 px-3 py-2.5 text-xs"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <div className="font-semibold text-slate-900">{pool.name}</div>
+                      <div className="text-[11px] text-slate-500">
+                        {pool.crewSize} чел./бриг. ·{' '}
+                        {pool.paymentMode === 'salary'
+                          ? `Оклад ${pool.monthlySalaryPerWorker ?? '—'} ₽/мес`
+                          : 'Сдельная оплата'}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={isFrozen}
+                        onClick={() => updatePoolCrews(pool.id, -1)}
+                        className="h-7 w-7 rounded border border-slate-300 bg-white font-mono text-sm font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+                      >
+                        −
+                      </button>
+                      <input
+                        type="number"
+                        disabled={isFrozen}
+                        min={0}
+                        max={20}
+                        value={pool.availableCrews}
+                        onChange={(e) =>
+                          updatePoolCrews(pool.id, Math.max(0, Number(e.target.value) || 0), true)
+                        }
+                        className="w-12 rounded border border-slate-300 py-1 text-center font-mono text-xs tabular-nums disabled:bg-slate-50"
+                      />
+                      <button
+                        type="button"
+                        disabled={isFrozen}
+                        onClick={() => updatePoolCrews(pool.id, 1)}
+                        className="h-7 w-7 rounded border border-slate-300 bg-white font-mono text-sm font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+                      >
+                        +
+                      </button>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-3">
+                    <input
+                      type="range"
+                      disabled={isFrozen}
+                      min={0}
+                      max={10}
+                      step={1}
+                      value={Math.min(10, pool.availableCrews)}
+                      onChange={(e) => updatePoolCrews(pool.id, Number(e.target.value), true)}
+                      className="h-1.5 flex-1 cursor-pointer accent-blue-700"
+                    />
+                    <select
+                      disabled={isFrozen}
+                      value={effStaffing}
+                      onChange={(e) => updatePoolStaffingType(pool.id, e.target.value as StaffingType)}
+                      className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] text-slate-700"
+                    >
+                      <option value="piecework">Сдельная бригада</option>
+                      <option value="permanent_staff">Постоянный штат</option>
+                      <option value="temporary_staff">Временный найм</option>
+                    </select>
                   </div>
                 </div>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => updatePoolCrews(pool.id, -1)}
-                    className="h-7 w-7 rounded border border-slate-300 bg-white font-mono text-sm font-bold text-slate-700 hover:bg-slate-50"
-                  >
-                    −
-                  </button>
-                  <input
-                    type="number"
-                    min={0}
-                    max={20}
-                    value={pool.availableCrews}
-                    onChange={(e) =>
-                      updatePoolCrews(pool.id, Math.max(0, Number(e.target.value) || 0), true)
-                    }
-                    className="w-12 rounded border border-slate-300 py-1 text-center font-mono text-xs tabular-nums"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => updatePoolCrews(pool.id, 1)}
-                    className="h-7 w-7 rounded border border-slate-300 bg-white font-mono text-sm font-bold text-slate-700 hover:bg-slate-50"
-                  >
-                    +
-                  </button>
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
 
           {/* Calendar & Dates */}
@@ -220,20 +309,22 @@ export function EconomicsScenariosTab({
               <label className="block font-medium text-slate-700">Старт проекта</label>
               <input
                 type="date"
+                disabled={isFrozen}
                 value={activeScenario.plannedStartDate}
                 onChange={(e) => onUpdateScenario({ plannedStartDate: e.target.value })}
-                className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono text-xs"
+                className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono text-xs disabled:bg-slate-50"
               />
             </div>
             <div>
               <label className="block font-medium text-slate-700">Договорной срок</label>
               <input
                 type="date"
+                disabled={isFrozen}
                 value={activeScenario.contractualFinishDate ?? ''}
                 onChange={(e) =>
                   onUpdateScenario({ contractualFinishDate: e.target.value || null })
                 }
-                className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono text-xs"
+                className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono text-xs disabled:bg-slate-50"
               />
             </div>
           </div>
@@ -242,11 +333,12 @@ export function EconomicsScenariosTab({
             <div>
               <label className="block font-medium text-slate-700">Рабочая неделя</label>
               <select
+                disabled={isFrozen}
                 value={activeScenario.workWeekDays}
                 onChange={(e) =>
                   onUpdateScenario({ workWeekDays: Number(e.target.value) as WorkWeekMode })
                 }
-                className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs disabled:bg-slate-50"
               >
                 <option value={5}>5 дней (Пн–Пт)</option>
                 <option value={6}>6 дней (Пн–Сб)</option>
@@ -254,12 +346,60 @@ export function EconomicsScenariosTab({
               </select>
             </div>
             <div>
-              <label className="block font-medium text-slate-700">Целевая маржа, %</label>
+              <div className="flex items-center justify-between">
+                <label className="font-medium text-slate-700">Целевая маржа, %</label>
+                <span className="font-mono text-[11px] text-slate-500">{activeScenario.targetMarginPct}%</span>
+              </div>
+              <input
+                type="range"
+                disabled={isFrozen}
+                min={0}
+                max={50}
+                step={1}
+                value={targetMarginNum}
+                onChange={(e) => onUpdateScenario({ targetMarginPct: e.target.value })}
+                className="mt-1 h-1.5 w-full cursor-pointer accent-blue-700"
+              />
               <input
                 type="text"
+                disabled={isFrozen}
                 value={activeScenario.targetMarginPct}
                 onChange={(e) => onUpdateScenario({ targetMarginPct: e.target.value })}
-                className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono text-xs"
+                className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1 font-mono text-xs disabled:bg-slate-50"
+              />
+            </div>
+          </div>
+
+          {/* Configurable VAT basis */}
+          <div className="grid grid-cols-2 gap-3 border-t border-slate-100 pt-3 text-xs">
+            <div>
+              <label className="block font-medium text-slate-700">Налоговая база</label>
+              <select
+                disabled={isFrozen}
+                value={activeScenario.taxBasis === 'without_vat' ? 'without_vat' : 'with_vat'}
+                onChange={(e) => {
+                  const nextBasis = e.target.value as TaxBasis;
+                  onUpdateScenario({
+                    taxBasis: nextBasis,
+                    vatRatePct:
+                      nextBasis === 'without_vat' ? undefined : activeScenario.vatRatePct || '20',
+                  });
+                }}
+                className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs disabled:bg-slate-50"
+              >
+                <option value="without_vat">Без НДС</option>
+                <option value="with_vat">С НДС (настраиваемая ставка)</option>
+              </select>
+            </div>
+            <div>
+              <label className="block font-medium text-slate-700">Ставка НДС, %</label>
+              <input
+                type="text"
+                disabled={isFrozen || activeScenario.taxBasis === 'without_vat'}
+                value={activeScenario.taxBasis === 'without_vat' ? '—' : activeScenario.vatRatePct ?? '20'}
+                onChange={(e) => onUpdateScenario({ vatRatePct: e.target.value })}
+                placeholder="20 или 22"
+                className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono text-xs disabled:bg-slate-50"
               />
             </div>
           </div>
@@ -270,36 +410,53 @@ export function EconomicsScenariosTab({
               <label className="block font-medium text-slate-700">Накладные фикс., ₽</label>
               <input
                 type="text"
+                disabled={isFrozen}
                 value={activeScenario.fixedOverhead}
                 onChange={(e) => onUpdateScenario({ fixedOverhead: e.target.value })}
-                className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono text-xs"
+                className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono text-xs disabled:bg-slate-50"
               />
             </div>
             <div>
               <label className="block font-medium text-slate-700">Накладные в месяц, ₽</label>
               <input
                 type="text"
+                disabled={isFrozen}
                 value={activeScenario.monthlyOverhead}
                 onChange={(e) => onUpdateScenario({ monthlyOverhead: e.target.value })}
-                className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono text-xs"
+                className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono text-xs disabled:bg-slate-50"
               />
             </div>
             <div>
               <label className="block font-medium text-slate-700">Прочие прямые, ₽</label>
               <input
                 type="text"
+                disabled={isFrozen}
                 value={activeScenario.otherDirectCost}
                 onChange={(e) => onUpdateScenario({ otherDirectCost: e.target.value })}
-                className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono text-xs"
+                className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono text-xs disabled:bg-slate-50"
               />
             </div>
             <div>
-              <label className="block font-medium text-slate-700">Резерв, %</label>
+              <div className="flex items-center justify-between">
+                <label className="font-medium text-slate-700">Резерв, %</label>
+                <span className="font-mono text-[11px] text-slate-500">{activeScenario.reservePct}%</span>
+              </div>
+              <input
+                type="range"
+                disabled={isFrozen}
+                min={0}
+                max={25}
+                step={0.5}
+                value={reserveNum}
+                onChange={(e) => onUpdateScenario({ reservePct: e.target.value })}
+                className="mt-1 h-1.5 w-full cursor-pointer accent-blue-700"
+              />
               <input
                 type="text"
+                disabled={isFrozen}
                 value={activeScenario.reservePct}
                 onChange={(e) => onUpdateScenario({ reservePct: e.target.value })}
-                className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono text-xs"
+                className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1 font-mono text-xs disabled:bg-slate-50"
               />
             </div>
           </div>
@@ -340,9 +497,7 @@ export function EconomicsScenariosTab({
         <div className="rounded-xl border border-slate-200 bg-white lg:col-span-7">
           <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4">
             <h2 className="text-base font-bold text-slate-900">Детализация экономики (Decimal)</h2>
-            <span className="text-xs text-slate-500">
-              {activeScenario.taxBasis === 'without_vat' ? 'Без НДС' : 'С НДС 20%'}
-            </span>
+            <span className="text-xs text-slate-500">{taxLabel}</span>
           </div>
 
           {snap && (
@@ -352,13 +507,55 @@ export function EconomicsScenariosTab({
                 { label: 'Выручка по материалам подрядчика', val: formatRub(snap.economics.revenueMaterial) },
                 { label: 'Выручка по комплексным позициям', val: formatRub(snap.economics.revenueCombined) },
                 { label: 'ИТОГО ДОГОВОРНАЯ ВЫРУЧКА (R)', val: formatRub(snap.economics.revenueTotal), bold: true },
+                ...(snap.economics.estimateContractTotal !== undefined &&
+                snap.economics.estimateContractTotal !== null
+                  ? [
+                      {
+                        label: 'Сверка выручки со сметой',
+                        val:
+                          snap.economics.isRevenueReconciled === false
+                            ? `Расхождение ${formatRub(snap.economics.revenueReconciliationDiff)} (смета: ${formatRub(snap.economics.estimateContractTotal)})`
+                            : `Совпадает (${formatRub(snap.economics.estimateContractTotal)})`,
+                        accent:
+                          snap.economics.isRevenueReconciled === false
+                            ? 'text-rose-700 font-semibold'
+                            : 'text-emerald-700',
+                      },
+                    ]
+                  : []),
                 {
                   label: 'Давальческие материалы (информационно, не в R)',
                   val: formatRub(snap.economics.informationalCustomerMaterial),
                   muted: true,
                 },
                 { label: 'Сдельный труд (C_piece)', val: formatRub(snap.economics.costPiecework) },
-                { label: 'Штатный ФОТ (C_salary, pro-rata без двойного учёта)', val: formatRub(snap.economics.costSalary) },
+                {
+                  label: 'Штатный ФОТ итого (C_salary, без двойного учёта)',
+                  val: formatRub(snap.economics.costSalary),
+                },
+                {
+                  label: '  · постоянный штат / временный найм',
+                  val: `${formatRub(snap.economics.costSalaryPermanent ?? '0.00')} / ${formatRub(snap.economics.costSalaryTemporary ?? '0.00')}`,
+                  muted: true,
+                },
+                ...(snap.economics.costSalaryPaidIdle && Number(snap.economics.costSalaryPaidIdle) > 0
+                  ? [
+                      {
+                        label: '  · из них оплачиваемый простой штата',
+                        val: formatRub(snap.economics.costSalaryPaidIdle),
+                        accent: 'text-amber-700',
+                      },
+                    ]
+                  : []),
+                ...(snap.economics.costSalaryUnusedStaff && Number(snap.economics.costSalaryUnusedStaff) > 0
+                  ? [
+                      {
+                        label: '  · из них неиспользованные штатные бригады',
+                        val: formatRub(snap.economics.costSalaryUnusedStaff),
+                        accent: 'text-amber-700',
+                      },
+                    ]
+                  : []),
                 { label: 'Закупка материалов подрядчика (C_material)', val: formatRub(snap.economics.costMaterial) },
                 { label: 'Накладные фиксированные', val: formatRub(snap.economics.costOverheadFixed) },
                 { label: 'Накладные временные (pro-rata)', val: formatRub(snap.economics.costOverheadTime) },
@@ -417,7 +614,7 @@ export function EconomicsScenariosTab({
           <div className="flex items-center gap-2">
             <Compass className="h-4 w-4 text-blue-700" />
             <h2 className="text-base font-bold text-slate-900">
-              Подбор допустимых вариантов (P4: срок / бюджет / ресурсы)
+              Эвристический подбор вариантов (срок / бюджет / ресурсы)
             </h2>
           </div>
           <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -447,6 +644,14 @@ export function EconomicsScenariosTab({
                 className="w-24 rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono"
               />
             )}
+            <label className="flex items-center gap-1.5 text-slate-700">
+              <input
+                type="checkbox"
+                checked={exploreWorkWeeks}
+                onChange={(e) => setExploreWorkWeeks(e.target.checked)}
+              />
+              5/6/7 дн.
+            </label>
             <button
               type="button"
               disabled={exploring}
@@ -479,9 +684,12 @@ export function EconomicsScenariosTab({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {exploreResult.candidates.slice(0, 8).map((c) => (
+                  {exploreResult.candidates.slice(0, 10).map((c) => (
                     <tr key={c.id} className={c.meetsTarget ? 'bg-emerald-50/30' : ''}>
-                      <td className="px-3 py-2 font-medium text-slate-900">{c.poolSummary}</td>
+                      <td className="px-3 py-2 font-medium text-slate-900">
+                        {c.poolSummary}
+                        {c.workWeekDays ? ` · ${c.workWeekDays}-дн.` : ''}
+                      </td>
                       <td className="whitespace-nowrap px-3 py-2 font-mono tabular-nums">
                         {formatRuDate(c.workFinishDate)}
                       </td>
@@ -545,7 +753,10 @@ export function EconomicsScenariosTab({
                 return (
                   <tr key={s.id} className={isActive ? 'bg-blue-50/40' : 'hover:bg-slate-50'}>
                     <td className="px-4 py-3">
-                      <div className="font-semibold text-slate-900">{s.name}</div>
+                      <div className="flex items-center gap-1.5 font-semibold text-slate-900">
+                        {s.isFrozen && <Lock className="h-3 w-3 text-amber-600" />}
+                        <span>{s.name}</span>
+                      </div>
                       <div className="text-[11px] text-slate-500">
                         {s.workWeekDays}-дн. неделя · {s.resourcePools.map((p) => `${p.availableCrews} бр.`).join(' / ')}
                       </div>
@@ -599,7 +810,7 @@ export function EconomicsScenariosTab({
                         >
                           {isActive ? 'Активен' : 'Выбрать'}
                         </button>
-                        {scenarios.length > 1 && (
+                        {scenarios.length > 1 && !s.isFrozen && (
                           <button
                             type="button"
                             onClick={() => void onDeleteScenario(s.id)}

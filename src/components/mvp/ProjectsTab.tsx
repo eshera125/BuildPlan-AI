@@ -1,7 +1,8 @@
 import { useState } from 'react';
 import { Archive, FolderPlus, RotateCcw } from 'lucide-react';
+import type { SupplyMode, TaxBasis } from '../../shared/contracts';
 import type { ProjectRecord } from '../../shared/mvpContracts';
-import { formatRuDate } from '../../utils/formatters';
+import { formatRuDate, formatTaxLabel } from '../../utils/formatters';
 
 interface ProjectsTabProps {
   projects: ProjectRecord[];
@@ -12,8 +13,9 @@ interface ProjectsTabProps {
     code: string;
     clientName: string;
     contractorName: string;
-    taxBasis: 'without_vat' | 'with_vat_20';
-    defaultSupplyMode: 'contractor_supplied' | 'customer_supplied' | 'works_only';
+    taxBasis: TaxBasis;
+    vatRatePct?: string | null;
+    defaultSupplyMode: SupplyMode;
     plannedStartDate: string;
     contractualFinishDate: string | null;
     workWeekDays: 5 | 6 | 7;
@@ -36,10 +38,9 @@ export function ProjectsTab({
   const [contractorName, setContractorName] = useState('');
   const [plannedStartDate, setPlannedStartDate] = useState('2027-02-01');
   const [contractualFinishDate, setContractualFinishDate] = useState('2027-04-30');
-  const [taxBasis, setTaxBasis] = useState<'without_vat' | 'with_vat_20'>('without_vat');
-  const [defaultSupplyMode, setDefaultSupplyMode] = useState<
-    'contractor_supplied' | 'customer_supplied' | 'works_only'
-  >('contractor_supplied');
+  const [taxBasis, setTaxBasis] = useState<TaxBasis>('without_vat');
+  const [vatRatePct, setVatRatePct] = useState<string>('20');
+  const [defaultSupplyMode, setDefaultSupplyMode] = useState<SupplyMode>('contractor_supplied');
   const [workWeekDays, setWorkWeekDays] = useState<5 | 6 | 7>(5);
   const [error, setError] = useState<string | null>(null);
 
@@ -60,6 +61,7 @@ export function ProjectsTab({
         clientName: clientName.trim(),
         contractorName: contractorName.trim(),
         taxBasis,
+        vatRatePct: taxBasis === 'without_vat' ? null : vatRatePct.trim() || '20',
         defaultSupplyMode,
         plannedStartDate,
         contractualFinishDate: contractualFinishDate || null,
@@ -148,7 +150,7 @@ export function ProjectsTab({
                           {formatRuDate(project.contractualFinishDate)}
                         </td>
                         <td className="px-4 py-3 text-xs text-slate-600">
-                          <div>{project.taxBasis === 'without_vat' ? 'Без НДС' : 'С НДС 20%'}</div>
+                          <div>{formatTaxLabel(project.taxBasis, project.vatRatePct)}</div>
                           <div className="text-slate-500">{project.workWeekDays}-дн. неделя</div>
                         </td>
                         <td className="px-4 py-3 text-right">
@@ -230,14 +232,26 @@ export function ProjectsTab({
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-700">Налоговая база</label>
-                <select
-                  value={taxBasis}
-                  onChange={(e) => setTaxBasis(e.target.value as 'without_vat' | 'with_vat_20')}
-                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
-                >
-                  <option value="without_vat">Без НДС</option>
-                  <option value="with_vat_20">С НДС 20%</option>
-                </select>
+                <div className="mt-1 flex items-center gap-2">
+                  <select
+                    value={taxBasis === 'with_vat_20' ? 'with_vat' : taxBasis}
+                    onChange={(e) => setTaxBasis(e.target.value as TaxBasis)}
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                  >
+                    <option value="without_vat">Без НДС</option>
+                    <option value="with_vat">С НДС</option>
+                  </select>
+                  {taxBasis !== 'without_vat' && (
+                    <input
+                      type="text"
+                      value={vatRatePct}
+                      onChange={(e) => setVatRatePct(e.target.value)}
+                      placeholder="20"
+                      aria-label="Ставка НДС, %"
+                      className="w-16 shrink-0 rounded-lg border border-slate-300 px-2 py-2 font-mono text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                    />
+                  )}
+                </div>
               </div>
             </div>
 
@@ -294,15 +308,12 @@ export function ProjectsTab({
                 </label>
                 <select
                   value={defaultSupplyMode}
-                  onChange={(e) =>
-                    setDefaultSupplyMode(
-                      e.target.value as 'contractor_supplied' | 'customer_supplied' | 'works_only',
-                    )
-                  }
+                  onChange={(e) => setDefaultSupplyMode(e.target.value as SupplyMode)}
                   className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
                 >
                   <option value="contractor_supplied">Материалы подрядчика</option>
                   <option value="customer_supplied">Давальческие материалы</option>
+                  <option value="mixed">Смешанное снабжение</option>
                   <option value="works_only">Только работы</option>
                 </select>
               </div>

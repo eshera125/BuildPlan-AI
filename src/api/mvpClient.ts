@@ -1,6 +1,7 @@
-import type { ApiErrorResponse } from '../shared/contracts';
+import type { ApiErrorResponse, SupplyMode, TaxBasis } from '../shared/contracts';
 import type {
   AiClassificationResponse,
+  AiStructureSuggestionResponse,
   BaselineRecord,
   CatalogState,
   EstimateLine,
@@ -70,8 +71,9 @@ export async function createProject(payload: {
   code?: string;
   clientName?: string;
   contractorName?: string;
-  taxBasis: 'without_vat' | 'with_vat_20';
-  defaultSupplyMode: 'contractor_supplied' | 'customer_supplied' | 'works_only';
+  taxBasis: TaxBasis;
+  vatRatePct?: string | null;
+  defaultSupplyMode: SupplyMode;
   plannedStartDate: string;
   contractualFinishDate: string | null;
   workWeekDays: 5 | 6 | 7;
@@ -112,14 +114,30 @@ export async function uploadEstimateWorkbook(
   return parseJson(res);
 }
 
+export async function suggestEstimateStructure(
+  projectId: string,
+  payload: { sourceFileId: string; sheetName?: string; useOpenRouter: boolean },
+): Promise<AiStructureSuggestionResponse> {
+  const res = await fetch(
+    `/api/v1/mvp/projects/${encodeURIComponent(projectId)}/import/suggest-structure`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+  );
+  return parseJson(res);
+}
+
 export async function confirmEstimateImport(
   projectId: string,
   payload: {
     sourceFileId: string;
     label: string;
     comment?: string;
-    taxBasis: 'without_vat' | 'with_vat_20';
-    defaultSupplyMode: 'contractor_supplied' | 'customer_supplied' | 'works_only';
+    taxBasis: TaxBasis;
+    vatRatePct?: string | null;
+    defaultSupplyMode: SupplyMode;
     parentVersionId?: string | null;
     saveProfileName?: string;
     profile: Omit<ImportProfile, 'id' | 'createdAt'>;
@@ -198,6 +216,43 @@ export async function saveCatalog(catalog: CatalogState): Promise<CatalogState> 
   return parseJson(res);
 }
 
+export async function learnCatalogMappings(payload: {
+  mappings: Array<{
+    description: string;
+    workTypeCode?: string | null;
+    newWorkTypeLabel?: string | null;
+    section?: string;
+    unit?: string;
+    trade?: string;
+    normPerShift?: string | null;
+    crewSize?: number | null;
+    pieceRate?: string | null;
+  }>;
+  dependencies?: Array<{
+    predecessorWorkTypeCode: string;
+    successorWorkTypeCode: string;
+    lagDays: number;
+    lagCalendar: 'work' | 'calendar';
+    rationale: string;
+  }>;
+}): Promise<{
+  catalog: CatalogState;
+  summary: {
+    addedWorkTypes: number;
+    addedAliases: number;
+    addedNorms: number;
+    addedRates: number;
+    addedDeps: number;
+  };
+}> {
+  const res = await fetch('/api/v1/mvp/catalog/learn-mappings', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return parseJson(res);
+}
+
 export async function createScenario(
   projectId: string,
   payload: {
@@ -225,6 +280,13 @@ export async function updateScenario(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(scenario),
     signal,
+  });
+  return parseJson(res);
+}
+
+export async function freezeScenario(scenarioId: string): Promise<ScenarioRecord> {
+  const res = await fetch(`/api/v1/mvp/scenarios/${encodeURIComponent(scenarioId)}/freeze`, {
+    method: 'POST',
   });
   return parseJson(res);
 }
@@ -305,6 +367,33 @@ export async function saveOpenRouterSettings(payload: {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
+  });
+  return parseJson(res);
+}
+
+export async function downloadStorageBackup(): Promise<{ blob: Blob; fileName: string }> {
+  const res = await fetch('/api/v1/mvp/storage/backup');
+  if (!res.ok) {
+    await parseJson(res);
+  }
+  const blob = await res.blob();
+  const disp = res.headers.get('Content-Disposition') ?? '';
+  const match = disp.match(/filename="([^"]+)"/);
+  const fileName = match?.[1] ?? 'BuildPlan_Backup.json';
+  return { blob, fileName };
+}
+
+export async function restoreStorageBackup(envelope: unknown): Promise<{
+  status: string;
+  projectsCount: number;
+  scenariosCount: number;
+  estimateVersionsCount: number;
+  baselinesCount: number;
+}> {
+  const res = await fetch('/api/v1/mvp/storage/restore', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(envelope),
   });
   return parseJson(res);
 }

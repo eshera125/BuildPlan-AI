@@ -1,80 +1,103 @@
-# Архитектура MVP
+# Архитектура MVP (актуализировано в фазе P7)
 
-## Стек и ограничения
+## Фактический стек и ограничения
 
-Модульный монолит. Python + FastAPI + Pydantic + SQLAlchemy + Alembic + SQLite. React + TypeScript + Vite; Tailwind/shadcn/ui для компонентов, AG Grid Community для крупных таблиц, Apache ECharts для аналитики. OpenPyXL для XLSX; Pandas только там, где он действительно упрощает обработку. Гант: Frappe Gantt — кандидат, проверить иерархию, масштаб, зависимости и производительность; если не подходит, простой собственный read-only SVG/HTML-вид из расчётных дат. Для PDF предпочтительно HTML/CSS с локальным Chromium/Playwright либо другая бесплатная библиотека с корректной кириллицей и многостраничной печатью. Выбрать по тесту в фазе P0/P5. OR-Tools — опционально после проверки, не требуется для первого планировщика. OpenRouter — через обычный HTTP/OpenAI-совместимый клиент, JSON-схема ответов и валидация. Pytest, Vitest/Testing Library по необходимости, Playwright для E2E. Не использовать Docker, Redis, Celery, микросервисы, платные enterprise-компоненты.
+Модульный монолит на **TypeScript + Node.js 22 + Express 4 + Zod + `decimal.js` + SQLite (`node:sqlite`)** и фронтенд **React 19 + TypeScript + Vite 6 + Tailwind CSS v4** в едином репозитории.
 
-Агент проверяет реально установленные версии Python/Node/Git и библиотеки, лицензии и совместимость до фиксации зависимостей. Использовать поддерживаемые стабильные версии, lock-файлы. Для Windows предусмотреть простые `setup.ps1`, `start.ps1` либо эквивалент. Не изменять системный Python, PATH и политику исполнения без разрешения. В production-local собранный frontend можно обслуживать FastAPI; в dev — Vite proxy на API. Слушать localhost. API-ключ в backend, не VITE_*. Хранить рабочие файлы в игнорируемом локальном `data/`, путь можно изменить переменной окружения. Отдельные тестовые БД.
+- **Точная арифметика**: `decimal.js` (`ROUND_HALF_UP` до `0.01`) во всех финансовых и ресурсных модулях; денежные значения и объёмы в JSON и SQLite хранятся каноническими строками (без `Number`/float).
+- **Импорт и экспорт**: `exceljs` (MIT) для безопасного read-only чтения `.xlsx/.xlsm` (без исполнения макросов и пересчёта формул) и выпуска редактируемых нативных `.xlsx`; `pdfkit` (MIT) с автопоиском кириллических TTF-шрифтов и горизонтальной пагинацией периодов для многостраничных векторных PDF (A3/A4); `multer` (MIT, лимит 25 МБ в памяти) для загрузки файлов.
+- **График и численность**: собственный детерминированный React/SVG-компонент диаграммы Ганта (`ScheduleTab`) и график численности (переключатель дневного окна и помесячной агрегации без 1-годичного усечения).
+- **Хранение данных**: транзакционная реляционная БД SQLite через встроенный модуль Node.js 22 `node:sqlite` (`data/buildplan.sqlite`, WAL, `PRAGMA foreign_keys = ON`), без нативных C++-аддонов, Docker, Redis, Firebase или платных сервисов. Реализован изолированный интерфейс `MvpStorageAdapter` (`SqliteMvpStorage` для приложения и `MemoryMvpStorage` только для unit/API-тестов), автоматическая миграция из legacy `data/mvp_state.json` с резервной копией, а также экспорт/восстановление резервных копий с проверкой SHA-256.
+- **ИИ-адаптер**: опциональный серверный клиент OpenRouter (`src/server/ai/openRouterAdapter.ts`) с явным согласием пользователя, батчингом (до 40 позиций), SSRF-валидацией URL, строгой Zod-валидацией, пометкой всех ответов `unconfirmed_proposal` и локальным детерминированным fallback. Встроенного учёта токенов/расходов OpenRouter в MVP нет.
+- **Режимы запуска**:
+  - **Локальный запуск (Windows / Linux / macOS)**: по умолчанию `APP_HOST=127.0.0.1`, `APP_PORT=3000`, строгий локальный CORS, рабочие файлы в локальном `data/` (настраивается через `APP_DATA_DIR`). Для Windows предусмотрены `scripts/setup.ps1` и `scripts/start.ps1`.
+  - **Google AI Studio Preview**: при `CLOUD_PREVIEW` / облачном окружении сервер слушает `0.0.0.0:3000`, в интерфейсе отображается явное уведомление о временном характере контейнера Preview и рекомендации скачивать резервную копию (`.json`).
 
-## Структура репозитория (целевая, создавать по мере необходимости)
+## Структура репозитория
 
 ```text
 BuildPlan-AI/
   AGENTS.md
   README.md
   START.md
-  .gitignore
+  server.ts                           # Точка входа Express + Vite (dev) / static dist (prod)
   .env.example
-  docs/
-  backend/
-    pyproject.toml
-    app/
-      main.py
-      config.py
-      api/             # HTTP endpoints, DTO
-      domain/          # модели, единицы, инварианты
-      calculation/     # чистые функции: объёмы, трудоёмкость, деньги
-      scheduling/      # календарь, зависимости, ресурсы, прогноз
-      services/        # сценарии, оркестрация, версии
-      importers/       # разбор XLSX, сопоставление колонок
-      ai/              # adapter OpenRouter, схемы, prompts
-      exporters/       # XLSX/PDF
-      persistence/     # ORM, репозитории, транзакции
-    migrations/
-    tests/
-  frontend/
-    package.json
-    src/
+  package.json
+  docs/                               # ТЗ, архитектура, расчёты, экспорт, импорт, ADR, статус
+  scripts/                            # setup.ps1, start.ps1 (Windows)
+  src/
+    shared/
+      contracts.ts                    # Базовые доменные типы (TaxBasis, SupplyMode, StaffingType, P0)
+      mvpContracts.ts                 # Полные контракты MVP (DTO, Decimal-строки)
+    types/
+      node-sqlite.d.ts                # Типы для встроенного node:sqlite (Node 22)
+    server/
+      app.ts                          # Фабрика Express, локальный/preview CORS, загрузка .env
       api/
-      features/       # objects, estimates, operations, resources, scenarios, schedule, export
-      components/
-      pages/
-  examples/           # только синтетические данные и генераторы
-  scripts/            # setup/start/test
-  tests/e2e/
-  data/               # gitignored: db, uploads, exports
+        router.ts                     # REST API P0 (/api/v1)
+        mvpRouter.ts                  # REST API MVP (/api/v1/mvp)
+      calculation/
+        decimalUtils.ts               # Безопасная арифметика decimal.js
+        calendar.ts                   # Рабочий календарь, вехи, pro-rata оклады по месяцам
+        engine.ts                     # Расчётное ядро P0
+        estimateFinance.ts            # Каноническая финансовая логика сметных строк (без двойного учёта)
+        operationGenerator.ts         # Генерация операций из сметы + материал-позиции + сверка
+        mvpEngine.ts                  # Многооперационный планировщик, ограничения и экономика (v1.1.0-p7)
+        scenarioSolver.ts             # Эвристический подбор вариантов (пулы + 5/6/7-дн. неделя) и C10
+      import/
+        excelImporter.ts              # Безопасный импорт .xlsx/.xlsm, профили, дифф версий, образец
+      ai/
+        openRouterAdapter.ts          # Локальный подбор + OpenRouter (классификация батчами и структура шапки)
+      export/
+        exporters.ts                  # Нативный экспорт XLSX и многостраничных кириллических PDF A3/A4
+      storage/
+        storageAdapter.ts             # Интерфейс MvpStorageAdapter и конверт резервной копии (SHA-256)
+        sqliteStorage.ts              # Реализация на node:sqlite с явными транзакциями и миграцией
+        memoryStorage.ts              # In-memory адаптер исключительно для тестов
+      services/
+        demoService.ts                # Демо-сценарии P0
+        mvpStore.ts                   # Доменный сервис: проекты, версии, сценарии, baseline, неизменяемость
+    api/
+      p0Client.ts
+      mvpClient.ts                    # Типизированный клиент REST API MVP
+    components/mvp/                   # 9 экранов приложения
+    utils/formatters.ts               # Форматирование денег/дат/НДС без дублирования формул
+    App.tsx
+  tests/
+    calculation.test.ts               # Базовая математика P0
+    api.test.ts                       # API P0
+    mvp.test.ts                       # Приёмочные тесты MVP (C01–C11, S01–S06, I01–I06, U01–U05)
+    p7_hardening.test.ts              # Финансовые, ресурсные, SQLite, AI и экспортные регрессии P7
+    e2e/smoke.spec.ts                 # Playwright E2E smoke-сценарий
+  data/                               # gitignored: buildplan.sqlite, uploads/, backups
 ```
 
-## Поток данных
+## Поток данных и инварианты
 
-`Upload → immutable source file + raw rows → mapping profile → normalized estimate revision → grouping proposals → confirmed operation mapping → scenario inputs + catalog snapshots → calculation + schedule → immutable result snapshot → UI/export`.
+`Upload (.xlsx/.xlsm) → immutable source file (SHA-256) → mapping / AI header suggestion → normalized estimate version (canonical work/material/total) → catalog / AI classification (unconfirmed_proposal) → confirmed version → operation generation (100% revenue reconciliation) → scenario inputs (pools, permanent/temporary/piecework staffing, fronts, constraints) → deterministic engine & scheduler → immutable snapshot / baseline → UI & XLSX/PDF export`.
 
-Разделить сырые строки, нормализованную смету и операции. Итоги сметы — агрегаты, не производственные строки. Формулы не пересчитывать LLM. Хранить подтверждённые снимки нормативов и параметров; изменения справочника не должны задним числом менять расчёт. Экспорт читает тот же snapshot, что UI. График и себестоимость используют одни назначения, даты и часы.
+1. **Единый источник истины**: `estimateFinance.ts` вычисляет канонические суммы работ, материалов и договорного итога строки без двойного учёта `combinedTotal` при наличии отдельных колонок работ и материалов.
+2. **Сверка выручки**: `mvpEngine.ts` сверяет договорную выручку сметы с распределённой выручкой операций; при пропущенных позициях, несбалансированных аллокациях или расхождении выручки сценарий не может быть признан экономически допустимым.
+3. **Персонал и простои**: различаются постоянный штат (`permanent_staff` — оплачивается за весь горизонт объекта включая оплачиваемые простои и неиспользованные штатные ресурсы), временный найм (`temporary_staff` — оплачивается по периоду занятости) и сдельные бригады (`piecework`).
+4. **Неизменяемость и версионность**: подтверждённая версия сметы, замороженный сценарий (`POST /scenarios/:id/freeze`), сценарий, на который ссылается базовый план, и сам Baseline неизменяемы (попытка прямой модификации возвращает HTTP `409 Conflict` с подсказкой создать копию/новую версию).
+5. **Налоговая база**: `without_vat` и `with_vat` с настраиваемой ставкой `vatRatePct` (без жёсткой фиксации 20% в формулах и заголовках).
+6. **Контроль принадлежности**: все маршруты `/api/v1/mvp/*` проверяют принадлежность версий смет, сценариев, исходных файлов и базовых планов целевому проекту.
 
-## API (проектный контракт, уточнить в P0)
+## Основные маршруты REST API (`/api/v1/mvp`)
 
-Префикс `/api/v1`. Pydantic DTO, даты ISO 8601, деньги/десятичные значения в JSON как строки, IDs UUID либо стабильные идентификаторы. Ошибки: код, понятное сообщение, список проблемных полей. Проверять принадлежность объектов. Для правок — ревизия/optimistic locking; конфликт 409. Транзакция при подтверждении версии. В документации OpenAPI описать единицы.
-
-| Группа | Минимальные действия |
+| Группа | Маршруты |
 |---|---|
-| `/health` | состояние приложения |
-| `/projects` | создание, список, детали, изменение черновых параметров, архив |
-| `/projects/{id}/imports` | загрузка, предпросмотр, подтверждение mapping, сравнение версии |
-| `/estimate-versions/{id}` | строки, сверка, diff, создание новой версии цен |
-| `/estimate-versions/{id}/classify` | AI-предложения, job/status, утверждение/правка |
-| `/catalog/*` | виды работ, нормы, ресурсы, ставки, зависимости; явные обновления |
-| `/projects/{id}/scenarios` | создание, копирование, список, параметры |
-| `/scenarios/{id}/calculate` | полный расчёт, диагностика, schedule, economics, daily resource demand |
-| `/scenarios/{id}/baseline` | фиксация согласованного результата |
-| `/snapshots/{id}/exports` | XLSX/PDF, детализация и договорной/внутренний режим |
-| `/settings/ai` | серверная конфигурация модели; ключ не возвращать клиенту |
-
-AI-запросы могут занимать время: локальный job/status или простой асинхронный механизм FastAPI с ограничениями, без отдельной инфраструктуры. Не считать незавершённый импорт подтверждённым. Отмена/ошибка не портит исходную версию. Расчёт чисел синхронный, UI debouncing и отмена устаревших запросов; результаты маркировать версией входов, не отображать устаревший результат как актуальный.
+| Здоровье и загрузка | `GET /api/v1/health`, `GET /bootstrap` (возвращает `storageMode`, `runtimeEnvironment`) |
+| Проекты | `POST /projects`, `PATCH /projects/:projectId`, `GET /projects/:projectId/workspace` |
+| Импорт смет | `GET /sample-estimate.xlsx`, `POST /projects/:projectId/import/upload`, `POST /projects/:projectId/import/suggest-structure`, `POST /projects/:projectId/import/confirm` |
+| Версии смет | `PUT /estimate-versions/:versionId/lines`, `POST /estimate-versions/:versionId/confirm`, `POST /estimate-versions/:versionId/adjust-prices`, `POST /estimate-versions/:versionId/classify` |
+| Справочники | `PUT /catalog`, `POST /catalog/learn-mappings` |
+| Сценарии и расчёт | `POST /projects/:projectId/scenarios`, `PUT /scenarios/:scenarioId`, `POST /scenarios/:scenarioId/freeze`, `POST /scenarios/:scenarioId/generate-from-estimate`, `POST /scenarios/:scenarioId/explore`, `GET /scenarios/:scenarioId/schedule-window`, `DELETE /scenarios/:scenarioId` |
+| Базовый план и экспорт | `POST /projects/:projectId/baselines`, `POST /projects/:projectId/export` |
+| Настройки и резервные копии | `PUT /settings/openrouter`, `GET /storage/backup`, `POST /storage/restore` |
 
 ## Разделение ответственности
 
-- Backend — единственный источник вычислений. UI форматирует деньги/даты, визуализирует графики, отображает диагностику и собирает данные. Не повторять формулы маржи/ресурсов в JS за пределами визуального форматирования.
-- Чистые функции получают явные входы и возвращают результат + warnings + детализацию. Не зависят от сетевых сервисов, текущего времени без параметра или БД.
-- Сервис сценариев собирает снапшот исходных данных, вызывает вычисления, сохраняет результат; повтор с одинаковыми входами детерминирован (исключая служебный timestamp).
-- Persistence: миграции Alembic; foreign keys в SQLite, транзакции; хранение точных Decimal как canonical strings или масштабированные целые с документированным масштабом, не полагаться на SQLite REAL для денег. Отдельная миграция и тест точности round-trip.
-- Режим разработки с синтетическими фикстурами, без живого API-ключа. Проверка ввода файлов: размер, расширение/содержимое, ограничение распаковки, пути под контролем приложения, без исполнения макросов.
+- **Сервер** — единственный источник расчётов, планирования, проверок целостности и хранения. Ошибки записи в SQLite откатывают транзакцию и возвращают HTTP `500` без рассинхронизации памяти и диска.
+- **Клиент (React)** — форматирование, ввод параметров (ползунки + кнопки + прямой ввод), интерактивная визуализация Ганта и численности (окно/помесячно), никаких дублирующих формул себестоимости/маржи/графика.
+- **Безопасность**: `OPENROUTER_API_KEY` читается только на сервере из `.env`; загруженные книги не исполняются; URL OpenRouter проходит проверку на SSRF (блокировка loopback/link-local/private IP); резервные копии проверяются по контрольной сумме SHA-256.

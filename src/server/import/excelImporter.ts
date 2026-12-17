@@ -18,6 +18,7 @@ import {
   parseStrictDecimal,
   roundMoney,
 } from '../calculation/decimalUtils.js';
+import { resolveEstimateLineContractMoney } from '../calculation/estimateFinance.js';
 import { computeEstimateReconciliation } from '../calculation/scenarioSolver.js';
 
 const MAX_PREVIEW_ROWS = 250;
@@ -409,6 +410,7 @@ function classifyRowType(
 function parseSupplyModeCell(raw: string | null, fallback: SupplyMode): SupplyMode {
   if (!raw) return fallback;
   const low = raw.toLowerCase();
+  if (low.includes('смеш') || low.includes('частичн')) return 'mixed';
   if (low.includes('давальч') || low.includes('заказчик')) return 'customer_supplied';
   if (low.includes('только работ') || low.includes('без мат')) return 'works_only';
   if (low.includes('подрядч')) return 'contractor_supplied';
@@ -565,6 +567,16 @@ export async function parseEstimateFromWorkbook(
           mismatchWarning = mismatchWarning ? `${mismatchWarning}; ${msg}` : msg;
         }
       }
+      const ctDec = parseStrictDecimal(combinedTotal);
+      const effWtDec = parseStrictDecimal(workTotal);
+      const effMtDec = parseStrictDecimal(materialTotal);
+      if (ctDec !== null && (effWtDec !== null || effMtDec !== null)) {
+        const sumWM = roundMoney((effWtDec ?? new ExactDecimal(0)).plus(effMtDec ?? new ExactDecimal(0)));
+        if (ctDec.minus(sumWM).abs().gt(new ExactDecimal('1'))) {
+          const msg = `Итого «Всего» (${formatMoneyString(ctDec)} ₽) ≠ Работы + Материалы (${formatMoneyString(sumWM)} ₽)`;
+          mismatchWarning = mismatchWarning ? `${mismatchWarning}; ${msg}` : msg;
+        }
+      }
     }
 
     const baseKey = buildLogicalLineKey(currentSection, code, description);
@@ -630,13 +642,8 @@ export function computeEstimateDiff(
   const ambiguousMatches: EstimateVersionDiff['ambiguousMatches'] = [];
 
   const getSum = (l: EstimateLine): string => {
-    const w = parseStrictDecimal(l.workTotal) ?? new ExactDecimal(0);
-    const m =
-      l.supplyMode === 'customer_supplied'
-        ? new ExactDecimal(0)
-        : (parseStrictDecimal(l.materialTotal) ?? new ExactDecimal(0));
-    const c = parseStrictDecimal(l.combinedTotal) ?? new ExactDecimal(0);
-    return formatMoneyString(w.plus(m).plus(c));
+    const resolved = resolveEstimateLineContractMoney(l);
+    return formatMoneyString(resolved.totalRevenue);
   };
 
   for (const oldLine of oldMoney) {

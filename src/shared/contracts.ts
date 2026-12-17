@@ -1,8 +1,10 @@
-export type TaxBasis = 'without_vat' | 'with_vat_20';
+export type TaxBasis = 'without_vat' | 'with_vat' | 'with_vat_20';
 
 export type PaymentMode = 'piecework' | 'salary';
 
-export type SupplyMode = 'contractor_supplied' | 'customer_supplied' | 'works_only';
+export type StaffingType = 'permanent_staff' | 'temporary_staff' | 'piecework';
+
+export type SupplyMode = 'contractor_supplied' | 'customer_supplied' | 'works_only' | 'mixed';
 
 export type WorkWeekMode = 5 | 6 | 7;
 
@@ -16,6 +18,7 @@ export interface P0CalculationInput {
   unit: string;
   currency: 'RUB';
   taxBasis: TaxBasis;
+  vatRatePct?: string;
   /** Volume of work in operation units (Decimal string >= 0) */
   volume: string;
   /** Norm output per shift for one reference crew (Decimal string > 0, or null if unknown) */
@@ -113,6 +116,7 @@ export interface P0ScheduleResult {
 export interface P0EconomicsResult {
   currency: 'RUB';
   taxBasis: TaxBasis;
+  vatRatePct?: string;
   revenueWork: string | null;
   revenueMaterial: string | null;
   revenueTotal: string | null;
@@ -174,7 +178,8 @@ export interface HealthResponse {
   app: string;
   phase: string;
   engineVersion: string;
-  storageMode: 'file' | 'memory';
+  storageMode: 'sqlite' | 'file' | 'memory';
+  runtimeEnvironment?: 'local' | 'cloud_preview';
   timestamp: string;
 }
 

@@ -25,6 +25,7 @@ import {
   deleteScenario,
   fetchMvpBootstrap,
   fetchProjectWorkspace,
+  freezeScenario,
   generateScenarioFromEstimate,
   patchProject,
   saveCatalog,
@@ -73,7 +74,8 @@ export default function App() {
   const [importProfiles, setImportProfiles] = useState<ImportProfile[]>([]);
   const [openRouterSettings, setOpenRouterSettings] = useState<OpenRouterPublicSettings | null>(null);
   const [engineVersion, setEngineVersion] = useState('');
-  const [storageMode, setStorageMode] = useState<'file' | 'memory'>('file');
+  const [storageMode, setStorageMode] = useState<'sqlite' | 'file' | 'memory'>('sqlite');
+  const [runtimeEnvironment, setRuntimeEnvironment] = useState<'local' | 'cloud_preview'>('local');
 
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -98,6 +100,7 @@ export default function App() {
       setOpenRouterSettings(boot.openRouterSettings);
       setEngineVersion(boot.engineVersion);
       setStorageMode(boot.storageMode);
+      setRuntimeEnvironment(boot.runtimeEnvironment ?? 'local');
 
       const targetId = preferredProjectId ?? activeProjectId ?? boot.activeProjectId;
       if (targetId) {
@@ -121,6 +124,7 @@ export default function App() {
         setOpenRouterSettings(boot.openRouterSettings);
         setEngineVersion(boot.engineVersion);
         setStorageMode(boot.storageMode);
+        setRuntimeEnvironment(boot.runtimeEnvironment ?? 'local');
         if (boot.activeProjectId) {
           setActiveProjectId(boot.activeProjectId);
           const ws = await fetchProjectWorkspace(boot.activeProjectId);
@@ -235,9 +239,12 @@ export default function App() {
     await loadWorkspace(workspace.project.id);
   };
 
-  const handleGenerateScenarioOps = async (versionId: string) => {
+  const handleGenerateScenarioOps = async (
+    versionId: string,
+    targetTab: NavTab = 'operations',
+  ) => {
     if (!workspace) return;
-    if (activeScenario) {
+    if (activeScenario && !activeScenario.isFrozen) {
       await generateScenarioFromEstimate(activeScenario.id, versionId);
     } else {
       await createScenario(workspace.project.id, {
@@ -247,7 +254,7 @@ export default function App() {
       });
     }
     await loadWorkspace(workspace.project.id);
-    setActiveTab('operations');
+    setActiveTab(targetTab);
   };
 
   const handleCloneScenario = async (name: string) => {
@@ -256,6 +263,12 @@ export default function App() {
       name,
       cloneFromScenarioId: activeScenario.id,
     });
+    await loadWorkspace(workspace.project.id);
+  };
+
+  const handleFreezeScenario = async (scenarioId: string) => {
+    if (!workspace) return;
+    await freezeScenario(scenarioId);
     await loadWorkspace(workspace.project.id);
   };
 
@@ -473,6 +486,7 @@ export default function App() {
               onSelectScenario={(sid) => void handleSelectScenario(sid)}
               onUpdateScenario={handleUpdateScenario}
               onCloneScenario={handleCloneScenario}
+              onFreezeScenario={handleFreezeScenario}
               onDeleteScenario={handleDeleteScenario}
               onApproveBaseline={handleApproveBaseline}
             />
@@ -493,8 +507,10 @@ export default function App() {
               settings={openRouterSettings}
               importProfiles={importProfiles}
               storageMode={storageMode}
+              runtimeEnvironment={runtimeEnvironment}
               engineVersion={engineVersion}
               onSaveSettings={handleSaveOpenRouter}
+              onStorageRestored={() => refreshAll()}
             />
           )}
         </main>

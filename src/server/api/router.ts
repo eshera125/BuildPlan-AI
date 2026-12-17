@@ -8,6 +8,8 @@ import type {
 } from '../../shared/contracts.js';
 import { calculateP0Operation, ENGINE_VERSION } from '../calculation/engine.js';
 import { P0ScenarioStore, SYNTHETIC_DEMO_PRESETS } from '../services/demoService.js';
+import type { MvpDataStore } from '../services/mvpStore.js';
+import { detectRuntimeEnvironment } from '../storage/storageAdapter.js';
 
 const nullableTrimmedString = z
   .union([z.string(), z.null()])
@@ -24,7 +26,8 @@ const p0CalculationInputSchema = z.object({
   trade: z.string().min(1, 'Укажите специальность').max(100),
   unit: z.string().min(1, 'Укажите единицу измерения').max(30),
   currency: z.literal('RUB').default('RUB'),
-  taxBasis: z.enum(['without_vat', 'with_vat_20']),
+  taxBasis: z.enum(['without_vat', 'with_vat', 'with_vat_20']),
+  vatRatePct: z.string().max(10).optional(),
   volume: z.string().min(1, 'Укажите объём работ'),
   normPerShift: nullableTrimmedString,
   crewSize: z.number().int().min(1, 'Минимум 1 человек в бригаде').max(500),
@@ -42,7 +45,7 @@ const p0CalculationInputSchema = z.object({
   monthlySalaryPerWorker: nullableTrimmedString,
   salaryAssignmentDaysOverride: z.number().int().min(1).max(366).nullable(),
   contractWorkUnitRate: nullableTrimmedString,
-  supplyMode: z.enum(['contractor_supplied', 'customer_supplied', 'works_only']),
+  supplyMode: z.enum(['contractor_supplied', 'customer_supplied', 'works_only', 'mixed']),
   contractMaterialTotal: nullableTrimmedString,
   internalMaterialPurchaseCost: nullableTrimmedString,
   fixedOverhead: z.string().min(1),
@@ -69,16 +72,17 @@ function formatZodError(error: z.ZodError): ApiErrorResponse {
   };
 }
 
-export function createApiRouter(store: P0ScenarioStore): express.Router {
+export function createApiRouter(store: P0ScenarioStore, mvpStore?: MvpDataStore): express.Router {
   const router = express.Router();
 
   router.get('/health', (_req, res) => {
     const payload: HealthResponse = {
       status: 'ok',
       app: 'BuildPlan AI',
-      phase: 'MVP (P0–P6)',
+      phase: 'MVP Hardened (P0–P7)',
       engineVersion: ENGINE_VERSION,
-      storageMode: store.getStorageMode(),
+      storageMode: mvpStore ? mvpStore.getStorageMode() : store.getStorageMode(),
+      runtimeEnvironment: detectRuntimeEnvironment(),
       timestamp: new Date().toISOString(),
     };
     res.json(payload);

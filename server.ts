@@ -3,6 +3,38 @@ import path from 'node:path';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import { createApiApp } from './src/server/app.js';
+import { detectRuntimeEnvironment, StoragePersistenceError } from './src/server/storage/storageAdapter.js';
+
+/**
+ * Lightweight zero-dependency .env loader for local Windows/macOS/Linux runs.
+ * Never overwrites variables already supplied by the OS or AI Studio Secrets.
+ */
+function loadLocalDotEnv(): void {
+  const envPath = path.resolve(process.cwd(), '.env');
+  if (!fs.existsSync(envPath)) return;
+  try {
+    const content = fs.readFileSync(envPath, 'utf-8');
+    for (const rawLine of content.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#')) continue;
+      const eqIdx = line.indexOf('=');
+      if (eqIdx <= 0) continue;
+      const key = line.slice(0, eqIdx).trim();
+      if (!/^[A-Z0-9_]+$/i.test(key)) continue;
+      if (process.env[key] !== undefined && process.env[key] !== '') continue;
+      let val = line.slice(eqIdx + 1).trim();
+      if (
+        (val.startsWith('"') && val.endsWith('"')) ||
+        (val.startsWith("'") && val.endsWith("'"))
+      ) {
+        val = val.slice(1, -1);
+      }
+      process.env[key] = val;
+    }
+  } catch {
+    // Non-fatal if .env is unreadable
+  }
+}
 
 function parseCliArg(flag: string): string | undefined {
   const args = process.argv.slice(2);
@@ -30,10 +62,14 @@ function resolvePort(isProd: boolean): number {
 }
 
 async function startServer(): Promise<void> {
+  loadLocalDotEnv();
+  const runtimeEnv = detectRuntimeEnvironment();
   const app = createApiApp({ dataDir: process.env.APP_DATA_DIR });
   const isProd = process.env.NODE_ENV === 'production';
   const port = resolvePort(isProd);
-  const host = parseCliArg('--host') || process.env.APP_HOST || process.env.HOST || '0.0.0.0';
+  // Default to 127.0.0.1 for local standalone Windows/Linux runs; 0.0.0.0 in Cloud Preview
+  const defaultHost = runtimeEnv === 'cloud_preview' ? '0.0.0.0' : '127.0.0.1';
+  const host = parseCliArg('--host') || process.env.APP_HOST || process.env.HOST || defaultHost;
 
   let viteServer: Awaited<ReturnType<typeof createViteServer>> | null = null;
 
@@ -78,6 +114,13 @@ async function startServer(): Promise<void> {
   }
 
   app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    if (err instanceof StoragePersistenceError) {
+      res.status(err.statusCode).json({
+        code: err.code,
+        message: err.message,
+      });
+      return;
+    }
     console.error('[BuildPlan AI] Unhandled server error:', err);
     res.status(500).json({
       code: 'INTERNAL_ERROR',
@@ -87,7 +130,7 @@ async function startServer(): Promise<void> {
 
   const httpServer = app.listen(port, host, () => {
     console.log(
-      `BuildPlan AI (MVP P0–P6) running at http://${host}:${port} (${isProd ? 'production' : 'development'})`,
+      `BuildPlan AI (P7) running at http://${host}:${port} (${isProd ? 'production' : 'development'}, env=${runtimeEnv}, storage=sqlite)`,
     );
   });
 

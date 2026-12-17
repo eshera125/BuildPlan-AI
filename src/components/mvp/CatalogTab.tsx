@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { Plus, Save, Trash2 } from 'lucide-react';
-import type { PaymentMode } from '../../shared/contracts';
+import type { PaymentMode, StaffingType } from '../../shared/contracts';
 import type {
   CatalogState,
   DataSourceStatus,
@@ -39,6 +39,7 @@ export function CatalogTab({ catalog, onSaveCatalog }: CatalogTabProps) {
       trade: 'Монтажники',
       crewSize: 4,
       paymentMode: 'piecework',
+      staffingType: 'piecework',
       availableCrews: 1,
       monthlySalaryPerWorker: null,
       defaultPieceRate: '350',
@@ -176,7 +177,7 @@ export function CatalogTab({ catalog, onSaveCatalog }: CatalogTabProps) {
               <tr>
                 <th className="px-4 py-3">Название пула</th>
                 <th className="px-4 py-3">Специальность</th>
-                <th className="px-4 py-3">Оплата</th>
+                <th className="px-4 py-3">Форма найма и оплаты</th>
                 <th className="px-4 py-3">Состав (чел.)</th>
                 <th className="px-4 py-3">Доступно бригад</th>
                 <th className="px-4 py-3">Оклад / Ставка по умолч.</th>
@@ -218,19 +219,26 @@ export function CatalogTab({ catalog, onSaveCatalog }: CatalogTabProps) {
                   </td>
                   <td className="px-4 py-2.5">
                     <select
-                      value={p.paymentMode}
-                      onChange={(e) =>
+                      value={
+                        p.staffingType ??
+                        (p.paymentMode === 'salary' ? 'permanent_staff' : 'piecework')
+                      }
+                      onChange={(e) => {
+                        const staffingType = e.target.value as StaffingType;
+                        const paymentMode: PaymentMode =
+                          staffingType === 'piecework' ? 'piecework' : 'salary';
                         setDraft({
                           ...draft,
                           resourcePools: draft.resourcePools.map((x) =>
-                            x.id === p.id ? { ...x, paymentMode: e.target.value as PaymentMode } : x,
+                            x.id === p.id ? { ...x, staffingType, paymentMode } : x,
                           ),
-                        })
-                      }
+                        });
+                      }}
                       className="rounded border border-slate-200 bg-white px-2 py-1 text-xs"
                     >
-                      <option value="piecework">Сделка</option>
-                      <option value="salary">Штат (оклад)</option>
+                      <option value="piecework">Сдельная бригада</option>
+                      <option value="permanent_staff">Постоянный штат (оклад)</option>
+                      <option value="temporary_staff">Временный найм (оклад)</option>
                     </select>
                   </td>
                   <td className="px-4 py-2.5">

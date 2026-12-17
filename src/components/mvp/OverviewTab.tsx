@@ -5,7 +5,7 @@ import type {
   ProjectRecord,
   ScenarioRecord,
 } from '../../shared/mvpContracts';
-import { formatPct, formatRuDate, formatRub } from '../../utils/formatters';
+import { formatPct, formatRuDate, formatRub, formatTaxLabel } from '../../utils/formatters';
 
 interface OverviewTabProps {
   project: ProjectRecord;
@@ -25,6 +25,47 @@ export function OverviewTab({
   const snap = activeScenario?.latestSnapshot ?? null;
   const baseSnap = activeBaseline?.snapshot ?? null;
 
+  const hasDataGap =
+    !snap ||
+    snap.status !== 'complete' ||
+    snap.economics.costTotal === null ||
+    snap.economics.marginPct === null ||
+    snap.economics.isRevenueReconciled === false ||
+    snap.allocationAudit.unbalancedCount > 0;
+
+  const marginNum = snap?.economics.marginPct !== null && snap?.economics.marginPct !== undefined
+    ? Number(snap.economics.marginPct)
+    : null;
+  const targetMarginNum = activeScenario ? Number(activeScenario.targetMarginPct) : 20;
+
+  const takeDecision = !snap
+    ? null
+    : hasDataGap
+      ? {
+          tone: 'border-amber-200 bg-amber-50 text-amber-900',
+          verdict: 'Решение не подтверждено — заполните пропуски',
+          detail:
+            snap.economics.isRevenueReconciled === false
+              ? 'Выручка модели не сходится со сметой.'
+              : snap.allocationAudit.unbalancedCount > 0
+                ? `Нераспределённые или несбалансированные строки сметы (${snap.allocationAudit.unbalancedCount}).`
+                : 'Отсутствуют нормы выработки, ставки или закупочные цены материалов.',
+        }
+      : marginNum !== null && marginNum >= targetMarginNum && snap.schedule.meetsDeadline !== false
+        ? {
+            tone: 'border-emerald-200 bg-emerald-50 text-emerald-900',
+            verdict: 'Объект выгоден и выполним в срок',
+            detail: `Маржа ${formatPct(snap.economics.marginPct)} ≥ цели ${activeScenario?.targetMarginPct}%, срок соблюдается.`,
+          }
+        : {
+            tone: 'border-rose-200 bg-rose-50 text-rose-900',
+            verdict: 'Требуется корректировка цены или состава бригад',
+            detail:
+              snap.schedule.meetsDeadline === false
+                ? `Просрочка +${snap.schedule.calendarDelayDays} кал. дн. и/или маржа ${formatPct(snap.economics.marginPct)} ниже цели ${activeScenario?.targetMarginPct}%.`
+                : `Маржа ${formatPct(snap.economics.marginPct)} ниже целевой (${activeScenario?.targetMarginPct}%).`,
+          };
+
   const statusTone =
     snap?.status === 'complete'
       ? 'text-emerald-800 bg-emerald-50 border-emerald-200'
@@ -38,6 +79,11 @@ export function OverviewTab({
       : snap?.status === 'preliminary'
         ? AlertTriangle
         : XCircle;
+
+  const taxLabel = formatTaxLabel(
+    activeScenario?.taxBasis ?? project.taxBasis,
+    activeScenario?.vatRatePct ?? project.vatRatePct,
+  );
 
   return (
     <div className="space-y-8">
@@ -54,7 +100,7 @@ export function OverviewTab({
             <span aria-hidden="true">·</span>
             <span>Сценарий: {activeScenario?.name ?? '—'}</span>
             <span aria-hidden="true">·</span>
-            <span>{project.taxBasis === 'without_vat' ? 'Без НДС' : 'С НДС 20%'}</span>
+            <span>{taxLabel}</span>
           </div>
         </div>
 
@@ -92,15 +138,48 @@ export function OverviewTab({
         </div>
       ) : (
         <>
+          {/* Quick 4-question decision banner for the contractor */}
+          {takeDecision && (
+            <div className={`rounded-xl border p-4 ${takeDecision.tone}`}>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <div className="text-sm font-bold">{takeDecision.verdict}</div>
+                  <div className="mt-0.5 text-xs opacity-90">{takeDecision.detail}</div>
+                </div>
+                <div className="flex flex-wrap items-center gap-4 text-xs">
+                  {snap.economics.priceDeltaToTarget !== null && (
+                    <div>
+                      <span className="opacity-75">Корректировка цены к цели:</span>{' '}
+                      <strong className="font-mono tabular-nums">
+                        {Number(snap.economics.priceDeltaToTarget) > 0 ? '+' : ''}
+                        {formatRub(snap.economics.priceDeltaToTarget)}
+                      </strong>
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('economics')}
+                    className="rounded-lg border border-current/25 bg-white/80 px-3 py-1.5 font-semibold text-slate-900 hover:bg-white"
+                  >
+                    Подобрать бригады и цену
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* 4-column primary KPI strip */}
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
             <div className="rounded-xl border border-slate-200 bg-white p-5">
-              <div className="text-xs font-medium text-slate-500">Договорная выручка</div>
+              <div className="text-xs font-medium text-slate-500">Договорная выручка ({taxLabel})</div>
               <div className="mt-2 font-mono text-2xl font-bold tabular-nums text-slate-900">
                 {formatRub(snap.economics.revenueTotal)}
               </div>
               <div className="mt-2 text-xs text-slate-500">
                 Работы: <span className="font-mono tabular-nums">{formatRub(snap.economics.revenueWork)}</span>
+                {snap.economics.isRevenueReconciled === false && (
+                  <span className="ml-1.5 font-semibold text-rose-700">· расхождение со сметой</span>
+                )}
               </div>
             </div>
 

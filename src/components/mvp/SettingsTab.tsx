@@ -1,12 +1,18 @@
-import { useState } from 'react';
-import { ShieldCheck } from 'lucide-react';
+import { useRef, useState } from 'react';
+import { Database, Download, ShieldCheck, Upload } from 'lucide-react';
 import type { ImportProfile, OpenRouterPublicSettings } from '../../shared/mvpContracts';
+import {
+  downloadStorageBackup,
+  restoreStorageBackup,
+  triggerBlobDownload,
+} from '../../api/mvpClient';
 import { formatRuTimestamp } from '../../utils/formatters';
 
 interface SettingsTabProps {
   settings: OpenRouterPublicSettings;
   importProfiles: ImportProfile[];
-  storageMode: 'file' | 'memory';
+  storageMode: 'sqlite' | 'file' | 'memory';
+  runtimeEnvironment: 'local' | 'cloud_preview';
   engineVersion: string;
   onSaveSettings: (payload: {
     baseUrl: string;
@@ -14,20 +20,25 @@ interface SettingsTabProps {
     timeoutSeconds: number;
     consentGiven: boolean;
   }) => Promise<void>;
+  onStorageRestored: () => Promise<void>;
 }
 
 export function SettingsTab({
   settings,
   importProfiles,
   storageMode,
+  runtimeEnvironment,
   engineVersion,
   onSaveSettings,
+  onStorageRestored,
 }: SettingsTabProps) {
+  const restoreInputRef = useRef<HTMLInputElement | null>(null);
   const [baseUrl, setBaseUrl] = useState(settings.baseUrl);
   const [model, setModel] = useState(settings.model);
   const [timeoutSeconds, setTimeoutSeconds] = useState(settings.timeoutSeconds);
   const [consentGiven, setConsentGiven] = useState(settings.consentGiven);
   const [saving, setSaving] = useState(false);
+  const [backupBusy, setBackupBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -51,12 +62,46 @@ export function SettingsTab({
     }
   };
 
+  const handleDownloadBackup = async () => {
+    setBackupBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const { blob, fileName } = await downloadStorageBackup();
+      triggerBlobDownload(blob, fileName);
+      setNotice(`Резервная копия «${fileName}» выгружена с контрольной суммой SHA-256.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Ошибка выгрузки резервной копии.');
+    } finally {
+      setBackupBusy(false);
+    }
+  };
+
+  const handleRestoreFile = async (file: File) => {
+    setBackupBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as unknown;
+      const res = await restoreStorageBackup(parsed);
+      await onStorageRestored();
+      setNotice(
+        `База восстановлена из копии: объектов ${res.projectsCount}, версий смет ${res.estimateVersionsCount}, сценариев ${res.scenariosCount}, базовых планов ${res.baselinesCount}.`,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Не удалось восстановить резервную копию.');
+    } finally {
+      setBackupBusy(false);
+    }
+  };
+
   return (
     <div className="space-y-8">
       <div>
-        <h1 className="text-2xl font-bold text-slate-900">Настройки и профили импорта</h1>
+        <h1 className="text-2xl font-bold text-slate-900">Настройки, хранилище и профили импорта</h1>
         <p className="mt-1 text-sm text-slate-600">
-          Конфигурация опционального адаптера OpenRouter и сохранённых шаблонов колонок смет.
+          Конфигурация опционального адаптера OpenRouter, резервное копирование SQLite и шаблоны колонок смет.
         </p>
       </div>
 
@@ -162,6 +207,79 @@ export function SettingsTab({
         </form>
 
         <div className="space-y-6 lg:col-span-5">
+          {/* Storage, Runtime & Backup/Restore */}
+          <div className="space-y-4 rounded-xl border border-slate-200 bg-white p-6 text-xs text-slate-600">
+            <div className="flex items-center gap-2">
+              <Database className="h-4 w-4 text-blue-700" />
+              <h2 className="text-base font-bold text-slate-900">Хранилище и резервные копии</h2>
+            </div>
+
+            {runtimeEnvironment === 'cloud_preview' && (
+              <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-amber-900">
+                Приложение работает в облачной среде предпросмотра. Рекомендуется скачивать резервную копию (JSON) перед завершением сессии или разворачивать BuildPlan AI локально на ПК.
+              </div>
+            )}
+
+            <dl className="space-y-2">
+              <div className="flex justify-between">
+                <dt className="text-slate-500">Расчётное ядро:</dt>
+                <dd className="font-mono text-slate-900">{engineVersion}</dd>
+              </div>
+              <div className="flex justify-between">
+                <dt className="text-slate-500">Среда запуска:</dt>
+                <dd className="font-medium text-slate-900">
+                  {runtimeEnvironment === 'cloud_preview' ? 'Облачный Preview' : 'Локальный компьютер'}
+                </dd>
+              </div>
+              <div className="flex justify-between">
+                <dt className="text-slate-500">Хранилище:</dt>
+                <dd className="font-mono text-slate-900">
+                  {storageMode === 'sqlite'
+                    ? 'SQLite (data/buildplan.sqlite)'
+                    : storageMode === 'file'
+                      ? 'JSON-файл'
+                      : 'Тестовая память'}
+                </dd>
+              </div>
+              <div className="flex justify-between">
+                <dt className="text-slate-500">Валюта по умолчанию:</dt>
+                <dd className="font-mono text-slate-900">RUB (₽)</dd>
+              </div>
+            </dl>
+
+            <div className="flex flex-wrap gap-2 border-t border-slate-100 pt-3">
+              <button
+                type="button"
+                disabled={backupBusy}
+                onClick={() => void handleDownloadBackup()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Скачать резервную копию
+              </button>
+              <input
+                ref={restoreInputRef}
+                type="file"
+                accept=".json"
+                className="hidden"
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  if (f) void handleRestoreFile(f);
+                  e.target.value = '';
+                }}
+              />
+              <button
+                type="button"
+                disabled={backupBusy}
+                onClick={() => restoreInputRef.current?.click()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50"
+              >
+                <Upload className="h-3.5 w-3.5" />
+                Восстановить из копии
+              </button>
+            </div>
+          </div>
+
           <div className="rounded-xl border border-slate-200 bg-white p-6">
             <h2 className="text-base font-bold text-slate-900">Сохранённые профили импорта</h2>
             {importProfiles.length === 0 ? (
@@ -181,26 +299,6 @@ export function SettingsTab({
                 ))}
               </ul>
             )}
-          </div>
-
-          <div className="rounded-xl border border-slate-200 bg-white p-6 text-xs text-slate-600">
-            <h2 className="text-base font-bold text-slate-900">Параметры локального экземпляра</h2>
-            <dl className="mt-3 space-y-2">
-              <div className="flex justify-between">
-                <dt className="text-slate-500">Расчётное ядро:</dt>
-                <dd className="font-mono text-slate-900">{engineVersion}</dd>
-              </div>
-              <div className="flex justify-between">
-                <dt className="text-slate-500">Хранилище:</dt>
-                <dd className="text-slate-900">
-                  {storageMode === 'file' ? 'Локальный файл (data/mvp_state.json)' : 'Оперативная память'}
-                </dd>
-              </div>
-              <div className="flex justify-between">
-                <dt className="text-slate-500">Валюта по умолчанию:</dt>
-                <dd className="font-mono text-slate-900">RUB (₽)</dd>
-              </div>
-            </dl>
           </div>
         </div>
       </div>

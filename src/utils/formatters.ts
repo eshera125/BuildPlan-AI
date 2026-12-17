@@ -99,3 +99,15 @@ export function formatRuTimestamp(iso: string): string {
     minute: '2-digit',
   });
 }
+
+export function formatTaxLabel(
+  taxBasis: 'without_vat' | 'with_vat' | 'with_vat_20' | undefined,
+  vatRatePct?: string | null,
+): string {
+  if (!taxBasis || taxBasis === 'without_vat') {
+    return 'Без НДС';
+  }
+  const rate = vatRatePct?.trim() || '20';
+  return `С НДС ${rate}%`;
+}
+

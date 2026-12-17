@@ -9,6 +9,7 @@ import type {
   ProjectRecord,
   ScheduledOperationResult,
 } from '../../shared/mvpContracts.js';
+import { formatTaxBasisLabel } from '../calculation/estimateFinance.js';
 
 const RU_MONTHS_SHORT = [
   'Янв',
@@ -124,8 +125,8 @@ function buildPeriodsForScale(
     }));
   }
 
-  // days scale (capped to first 45 days for readable columns)
-  const daySlice = snapshot.schedule.dailyLoad.slice(0, 45);
+  // days scale (capped to 90 days in Gantt columns to prevent 1500+ Excel columns; full daily load is on Sheet 2)
+  const daySlice = snapshot.schedule.dailyLoad.slice(0, 90);
   return daySlice.map((d) => ({
     key: d.date,
     label: `${d.date.slice(8, 10)}.${d.date.slice(5, 7)}`,
@@ -158,6 +159,7 @@ export async function generateXlsxExport(params: {
 
   const paperSize = (request.pageSize === 'A3' ? 8 : 9) as ExcelJS.PaperSize; // 8=A3, 9=A4 in OOXML
   const orientation = request.orientation;
+  const taxLabel = formatTaxBasisLabel(snapshot.economics.taxBasis, snapshot.economics.vatRatePct);
 
   if (request.mode === 'contract') {
     const ws = wb.addWorksheet('Договорной ГПР', {
@@ -181,7 +183,7 @@ export async function generateXlsxExport(params: {
       `Объект: ${project.name}`,
       '',
       request.contractNumber ? `Договор: ${request.contractNumber}` : '',
-      `Редакция: ${snapshot.id.slice(0, 12)} от ${formatRuDate(request.editionDate || snapshot.calculatedAt.slice(0, 10))}`,
+      `Редакция: ${snapshot.id.slice(0, 12)} от ${formatRuDate(request.editionDate || snapshot.calculatedAt.slice(0, 10))} (${taxLabel})`,
     ]);
     ws.addRow([
       `Заказчик: ${request.clientName || project.clientName || '—'}`,
@@ -203,7 +205,7 @@ export async function generateXlsxExport(params: {
       headers.push('Ед. изм.', 'Объём');
     }
     if (request.includeContractSums) {
-      headers.push('Договорная стоимость, ₽');
+      headers.push(`Договорная стоимость (${taxLabel}), ₽`);
     }
     headers.push('Начало', 'Окончание', ...periods.map((p) => p.label));
 
@@ -275,7 +277,6 @@ export async function generateXlsxExport(params: {
           }
         });
 
-        // Apply native Excel date & currency formats
         const startCol = fixedColsCount - 1;
         const finishCol = fixedColsCount;
         row.getCell(startCol).numFmt = 'dd.mm.yyyy';
@@ -330,7 +331,6 @@ export async function generateXlsxExport(params: {
       });
     }
 
-    // Milestones section (if enabled)
     if (request.includeMilestones && snapshot.schedule.milestones.length > 0) {
       ws.addRow([]);
       const msTitle = ws.addRow(['', 'Контрольные вехи (фронты и поставки)']);
@@ -450,7 +450,32 @@ export async function generateXlsxExport(params: {
     ws.getColumn(5).width = 22;
     for (let c = 6; c <= headers.length; c += 1) ws.getColumn(c).width = 11;
 
-    // Sheet 2: Daily Planned Headcount
+    // Sheet 2: Monthly Load Summary (compact multi-year overview)
+    const wsMonthly = wb.addWorksheet('Помесячная численность');
+    const mh = wsMonthly.addRow([
+      'Месяц',
+      'Рабочих дней',
+      'Пик, чел.',
+      'Средняя в раб. дни, чел.',
+      'Макс. дефицит, чел.',
+    ]);
+    mh.font = { bold: true };
+    for (const m of snapshot.schedule.monthlyLoadSummary ?? []) {
+      const r = wsMonthly.addRow([
+        formatMonthLabel(m.month),
+        m.workDays,
+        m.peakHeadcount,
+        parseNum(m.avgHeadcount),
+        m.maxDeficit,
+      ]);
+      r.getCell(4).numFmt = '0.0';
+    }
+    wsMonthly.views = [{ state: 'frozen', xSplit: 1, ySplit: 1 }];
+    wsMonthly.columns.forEach((col) => {
+      col.width = 20;
+    });
+
+    // Sheet 3: Full Daily Planned Headcount (no 1-year truncation)
     const wsLoad = wb.addWorksheet('Плановая численность');
     const trades = Array.from(
       new Set(snapshot.schedule.scheduledOperations.map((o) => o.trade)),
@@ -487,7 +512,7 @@ export async function generateXlsxExport(params: {
     ws.addRow([
       `Снимок: ${snapshot.id}`,
       `Статус: ${snapshot.statusLabel}`,
-      `База: ${snapshot.economics.taxBasis === 'without_vat' ? 'Без НДС' : 'С НДС 20%'}`,
+      `База: ${taxLabel}`,
     ]);
     ws.addRow([]);
 
@@ -497,9 +522,15 @@ export async function generateXlsxExport(params: {
       ['Выручка по материалам подрядчика, ₽', parseNum(eco.revenueMaterial)],
       ['Выручка по комплексным позициям, ₽', parseNum(eco.revenueCombined)],
       ['ИТОГО ДОГОВОРНАЯ ВЫРУЧКА, ₽', parseNum(eco.revenueTotal)],
+      ['Итого по смете (контроль сверки), ₽', eco.estimateContractTotal !== undefined ? (parseNum(eco.estimateContractTotal) ?? 'Не привязана') : 'Не привязана'],
+      ['Сверка выручки со сметой', eco.isRevenueReconciled === false ? `РАСХОЖДЕНИЕ (${eco.revenueReconciliationDiff ?? '—'} ₽)` : 'Совпадает'],
       ['Давальческие материалы (информационно, не в выручке), ₽', parseNum(eco.informationalCustomerMaterial)],
-      ['Сдельный труд, ₽', parseNum(eco.costPiecework) ?? 'Не определено'],
-      ['Штатный ФОТ (pro-rata без двойного учёта), ₽', parseNum(eco.costSalary) ?? 'Не определено'],
+      ['Сдельный труд (бригады), ₽', parseNum(eco.costPiecework) ?? 'Не определено'],
+      ['Штатный ФОТ (итого без двойного учёта), ₽', parseNum(eco.costSalary) ?? 'Не определено'],
+      ['  — в т.ч. постоянный штат, ₽', parseNum(eco.costSalaryPermanent) ?? 'Не определено'],
+      ['  — в т.ч. временно привлечённый штат, ₽', parseNum(eco.costSalaryTemporary) ?? 'Не определено'],
+      ['  — из них оплачиваемый простой штата, ₽', parseNum(eco.costSalaryPaidIdle) ?? 'Не определено'],
+      ['  — из них неиспользованные штатные бригады, ₽', parseNum(eco.costSalaryUnusedStaff) ?? 'Не определено'],
       ['Закупка материалов подрядчика, ₽', parseNum(eco.costMaterial) ?? 'Не определено'],
       ['Накладные фиксированные, ₽', parseNum(eco.costOverheadFixed)],
       ['Накладные временные, ₽', parseNum(eco.costOverheadTime) ?? 'Не определено'],
@@ -554,7 +585,7 @@ export async function generateXlsxExport(params: {
     }
     ws.addRow([]);
     ws.addRow(['Правило округления:', eco.roundingRule]);
-    ws.getColumn(1).width = 48;
+    ws.getColumn(1).width = 50;
     for (let c = 2; c <= 8; c += 1) ws.getColumn(c).width = 18;
   } else {
     // normalized_estimate
@@ -573,6 +604,7 @@ export async function generateXlsxExport(params: {
       'Цена работ',
       'Сумма работ',
       'Сумма мат.',
+      'Комплексная сумма',
       'Снабжение',
       'Ключ строки',
     ]);
@@ -590,15 +622,16 @@ export async function generateXlsxExport(params: {
         parseNum(line.workUnitPrice),
         parseNum(line.workTotal),
         parseNum(line.materialTotal),
+        parseNum(line.combinedTotal),
         line.supplyMode,
         line.logicalLineKey,
       ]);
-      for (const c of [9, 10, 11]) {
+      for (const c of [9, 10, 11, 12]) {
         if (typeof r.getCell(c).value === 'number') r.getCell(c).numFmt = '#,##0.00';
       }
     }
     ws.getColumn(6).width = 44;
-    ws.getColumn(13).width = 32;
+    ws.getColumn(14).width = 32;
   }
 
   const out = await wb.xlsx.writeBuffer();
@@ -607,7 +640,8 @@ export async function generateXlsxExport(params: {
 
 /**
  * Generates vector/text Cyrillic PDF directly from MvpCalculationSnapshot (EXPORT.md).
- * Multi-page, repeated table headers, graphical Gantt bars, zero internal cost leakage in contract mode.
+ * Multi-page (both vertical rows and horizontal period bands — NO silent period truncation!),
+ * repeated table headers, graphical Gantt bars, zero internal cost leakage in contract mode.
  */
 export async function generatePdfExport(params: {
   project: ProjectRecord;
@@ -617,6 +651,7 @@ export async function generatePdfExport(params: {
 }): Promise<Buffer> {
   const { project, snapshot, request, isBaseline } = params;
   const fonts = resolveCyrillicFontPaths();
+  const taxLabel = formatTaxBasisLabel(snapshot.economics.taxBasis, snapshot.economics.vatRatePct);
 
   return new Promise<Buffer>((resolve, reject) => {
     const doc = new PDFDocument({
@@ -650,20 +685,33 @@ export async function generatePdfExport(params: {
     const startX = doc.page.margins.left;
     const bottomLimit = doc.page.height - doc.page.margins.bottom - 38;
 
-    const periods = buildPeriodsForScale(snapshot, request.scale);
-    const maxCols = request.pageSize === 'A3' ? 14 : 9;
-    const visiblePeriods = periods.slice(0, maxCols);
+    const allPeriods = buildPeriodsForScale(snapshot, request.scale);
+    const maxColsPerBand = request.pageSize === 'A3' ? 14 : 9;
+
+    // Split periods into horizontal continuation bands so NO months/weeks are silently truncated!
+    const periodBands: Array<typeof allPeriods> = [];
+    if (allPeriods.length === 0) {
+      periodBands.push([]);
+    } else {
+      for (let i = 0; i < allPeriods.length; i += maxColsPerBand) {
+        periodBands.push(allPeriods.slice(i, i + maxColsPerBand));
+      }
+    }
 
     const isContract = request.mode === 'contract';
     const isDraftWarning = isContract && (!isBaseline || !snapshot.isComplete);
 
-    const drawHeader = () => {
+    const drawHeader = (bandIndex: number) => {
       let y = doc.page.margins.top;
+      const bandSuffix =
+        periodBands.length > 1
+          ? ` — Период ${bandIndex + 1} из ${periodBands.length}`
+          : '';
       applyBoldFont().fontSize(13).fillColor('#0F172A');
       doc.text(
-        isContract
+        (isContract
           ? request.appendixTitle || 'График производства работ (договорной вид)'
-          : `Производственный график работ — ${project.name}`,
+          : `Производственный график работ — ${project.name}`) + bandSuffix,
         startX,
         y,
         { width: pageW },
@@ -672,7 +720,7 @@ export async function generatePdfExport(params: {
 
       applyRegularFont().fontSize(8.5).fillColor('#334155');
       const metaLine = isContract
-        ? `Объект: ${project.name}   |   Договор: ${request.contractNumber || '—'}   |   Редакция: ${snapshot.id.slice(0, 12)} от ${formatRuDate(request.editionDate || snapshot.calculatedAt.slice(0, 10))}`
+        ? `Объект: ${project.name}   |   Договор: ${request.contractNumber || '—'}   |   Редакция: ${snapshot.id.slice(0, 12)} от ${formatRuDate(request.editionDate || snapshot.calculatedAt.slice(0, 10))} (${taxLabel})`
         : `Объект: ${project.name}   |   Снимок: ${snapshot.id.slice(0, 12)}   |   Период: ${formatRuDate(snapshot.schedule.workStartDate)} – ${formatRuDate(snapshot.schedule.workFinishDate)}   |   Пик: ${snapshot.schedule.peakHeadcount} чел.`;
       doc.text(metaLine, startX, y, { width: pageW });
       y += 14;
@@ -706,66 +754,34 @@ export async function generatePdfExport(params: {
     const colExtraW = isContract ? (request.includeContractSums ? 90 : 0) : 78;
     const colDatesW = 112;
     const ganttW = Math.max(160, pageW - colNumW - colNameW - colExtraW - colDatesW);
-    const periodColW = visiblePeriods.length > 0 ? ganttW / visiblePeriods.length : ganttW;
 
-    const drawTableHeader = (y: number) => {
-      const h = 24;
-      doc.rect(startX, y, pageW, h).fill('#0F172A');
-      applyBoldFont().fontSize(7.5).fillColor('#FFFFFF');
-      let x = startX;
-      doc.text('№', x + 3, y + 8, { width: colNumW - 6, align: 'center' });
-      x += colNumW;
-      doc.text(isContract ? 'Раздел / Этап работ' : 'Операция / Фронт', x + 4, y + 8, {
-        width: colNameW - 8,
-      });
-      x += colNameW;
-      if (colExtraW > 0) {
-        doc.text(isContract ? 'Сумма договора' : 'Ресурс / чел.', x + 3, y + 8, {
-          width: colExtraW - 6,
-          align: 'center',
-        });
-        x += colExtraW;
-      }
-      doc.text('Начало – Окончание', x + 3, y + 8, { width: colDatesW - 6, align: 'center' });
-      x += colDatesW;
-
-      for (const p of visiblePeriods) {
-        doc.text(p.label.replace('\n', ' '), x + 2, y + 8, {
-          width: periodColW - 4,
-          align: 'center',
-        });
-        x += periodColW;
-      }
-      return y + h;
-    };
-
-    interface PdfRowItem {
+    interface PdfRowBase {
       label: string;
       extra: string;
       start: string | null;
       finish: string | null;
-      cells: Array<{ active: boolean; partial: boolean }>;
+      matchCell: (p: (typeof allPeriods)[number]) => { active: boolean; partial: boolean };
     }
 
-    const rows: PdfRowItem[] = [];
+    const baseRows: PdfRowBase[] = [];
     if (isContract && request.aggregationLevel !== 'operation') {
       const rollups =
         request.aggregationLevel === 'section'
           ? snapshot.schedule.sectionRollups
           : snapshot.schedule.groupRollups;
       for (const r of rollups) {
-        rows.push({
+        baseRows.push({
           label:
             request.aggregationLevel === 'group' ? `${r.section} — ${r.label}` : r.label,
           extra: request.includeContractSums ? formatRubPlain(r.contractRevenue) : '',
           start: r.startDate,
           finish: r.finishDate,
-          cells: visiblePeriods.map((p) => p.matchRollup(r)),
+          matchCell: (p) => p.matchRollup(r),
         });
       }
     } else {
       for (const op of snapshot.schedule.scheduledOperations) {
-        rows.push({
+        baseRows.push({
           label: `${op.section}: ${op.label} (${op.frontName})`,
           extra: isContract
             ? request.includeContractSums
@@ -774,68 +790,109 @@ export async function generatePdfExport(params: {
             : `${op.effectiveCrews} бр. / ${op.headcount} чел.`,
           start: op.startDate,
           finish: op.finishDate,
-          cells: visiblePeriods.map((p) => ({ active: p.matchOp(op), partial: false })),
+          matchCell: (p) => ({ active: p.matchOp(op), partial: false }),
         });
       }
     }
 
-    let y = drawTableHeader(drawHeader());
     const rowH = 22;
+    let y = doc.page.margins.top;
 
-    rows.forEach((item, idx) => {
-      if (y + rowH > bottomLimit) {
+    periodBands.forEach((bandPeriods, bandIndex) => {
+      if (bandIndex > 0) {
         doc.addPage();
-        y = drawTableHeader(drawHeader());
       }
+      const periodColW = bandPeriods.length > 0 ? ganttW / bandPeriods.length : ganttW;
 
-      if (idx % 2 === 1) {
-        doc.rect(startX, y, pageW, rowH).fill('#F8FAFC');
-      }
-      doc.rect(startX, y, pageW, rowH).strokeColor('#CBD5E1').lineWidth(0.5).stroke();
-
-      let x = startX;
-      applyRegularFont().fontSize(7.5).fillColor('#0F172A');
-      doc.text(String(idx + 1), x + 2, y + 7, { width: colNumW - 4, align: 'center' });
-      x += colNumW;
-      doc.text(item.label, x + 4, y + 6, { width: colNameW - 8, height: rowH - 6, ellipsis: true });
-      x += colNameW;
-
-      if (colExtraW > 0) {
-        doc.text(item.extra, x + 3, y + 7, {
-          width: colExtraW - 6,
-          align: isContract ? 'right' : 'center',
+      const drawTableHeader = (startY: number) => {
+        const h = 24;
+        doc.rect(startX, startY, pageW, h).fill('#0F172A');
+        applyBoldFont().fontSize(7.5).fillColor('#FFFFFF');
+        let x = startX;
+        doc.text('№', x + 3, startY + 8, { width: colNumW - 6, align: 'center' });
+        x += colNumW;
+        doc.text(isContract ? 'Раздел / Этап работ' : 'Операция / Фронт', x + 4, startY + 8, {
+          width: colNameW - 8,
         });
-        x += colExtraW;
-      }
-
-      doc.text(`${formatRuDate(item.start)} – ${formatRuDate(item.finish)}`, x + 2, y + 7, {
-        width: colDatesW - 4,
-        align: 'center',
-      });
-      x += colDatesW;
-
-      for (const cell of item.cells) {
-        doc
-          .moveTo(x, y)
-          .lineTo(x, y + rowH)
-          .strokeColor('#E2E8F0')
-          .lineWidth(0.4)
-          .stroke();
-        if (cell.active) {
-          doc
-            .rect(x + 2, y + 5, Math.max(4, periodColW - 4), rowH - 10)
-            .fill(cell.partial ? '#93C5FD' : isContract ? '#1D4ED8' : '#0284C7');
+        x += colNameW;
+        if (colExtraW > 0) {
+          doc.text(isContract ? 'Сумма договора' : 'Ресурс / чел.', x + 3, startY + 8, {
+            width: colExtraW - 6,
+            align: 'center',
+          });
+          x += colExtraW;
         }
-        x += periodColW;
-      }
+        doc.text('Начало – Окончание', x + 3, startY + 8, { width: colDatesW - 6, align: 'center' });
+        x += colDatesW;
 
-      y += rowH;
+        for (const p of bandPeriods) {
+          doc.text(p.label.replace('\n', ' '), x + 2, startY + 8, {
+            width: periodColW - 4,
+            align: 'center',
+          });
+          x += periodColW;
+        }
+        return startY + h;
+      };
+
+      y = drawTableHeader(drawHeader(bandIndex));
+
+      baseRows.forEach((item, idx) => {
+        if (y + rowH > bottomLimit) {
+          doc.addPage();
+          y = drawTableHeader(drawHeader(bandIndex));
+        }
+
+        if (idx % 2 === 1) {
+          doc.rect(startX, y, pageW, rowH).fill('#F8FAFC');
+        }
+        doc.rect(startX, y, pageW, rowH).strokeColor('#CBD5E1').lineWidth(0.5).stroke();
+
+        let x = startX;
+        applyRegularFont().fontSize(7.5).fillColor('#0F172A');
+        doc.text(String(idx + 1), x + 2, y + 7, { width: colNumW - 4, align: 'center' });
+        x += colNumW;
+        doc.text(item.label, x + 4, y + 6, { width: colNameW - 8, height: rowH - 6, ellipsis: true });
+        x += colNameW;
+
+        if (colExtraW > 0) {
+          doc.text(item.extra, x + 3, y + 7, {
+            width: colExtraW - 6,
+            align: isContract ? 'right' : 'center',
+          });
+          x += colExtraW;
+        }
+
+        doc.text(`${formatRuDate(item.start)} – ${formatRuDate(item.finish)}`, x + 2, y + 7, {
+          width: colDatesW - 4,
+          align: 'center',
+        });
+        x += colDatesW;
+
+        for (const p of bandPeriods) {
+          const cell = item.matchCell(p);
+          doc
+            .moveTo(x, y)
+            .lineTo(x, y + rowH)
+            .strokeColor('#E2E8F0')
+            .lineWidth(0.4)
+            .stroke();
+          if (cell.active) {
+            doc
+              .rect(x + 2, y + 5, Math.max(4, periodColW - 4), rowH - 10)
+              .fill(cell.partial ? '#93C5FD' : isContract ? '#1D4ED8' : '#0284C7');
+          }
+          x += periodColW;
+        }
+
+        y += rowH;
+      });
     });
 
-    // Milestones & Legend & Signature block
+    // Milestones & Legend & Signature block on the final band
     if (y + 72 > bottomLimit) {
       doc.addPage();
-      y = drawHeader();
+      y = drawHeader(periodBands.length - 1);
     }
     y += 10;
     applyRegularFont().fontSize(7.5).fillColor('#475569');

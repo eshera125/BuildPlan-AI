@@ -639,7 +639,7 @@ describe('BuildPlan AI MVP Acceptance — Import, OpenRouter (I01-I06), P4 Explo
     const reopenedProd = new ExcelJS.Workbook();
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     await reopenedProd.xlsx.load(prodXlsx as any);
-    expect(reopenedProd.worksheets.length).toBe(2);
+    expect(reopenedProd.worksheets.length).toBe(3);
 
     // P5 Contractual & Production Cyrillic PDFs
     const contractPdf = await generatePdfExport({
