@@ -1,0 +1,1657 @@
+import crypto from 'node:crypto';
+import type { CalculationStatus, DiagnosticMessage, MissingFieldInfo } from '../../shared/contracts.js';
+import type {
+  AllocationAuditItem,
+  DailyProjectLoad,
+  EstimateVersion,
+  GroupScheduleRollup,
+  MvpCalculationSnapshot,
+  ScenarioOperation,
+  ScenarioRecord,
+  ScheduledOperationResult,
+  SectionEconomicsSummary,
+  WorkInterval,
+} from '../../shared/mvpContracts.js';
+import {
+  addCalendarDays,
+  computeProRataMonthFraction,
+  diffCalendarDays,
+  inclusiveCalendarDays,
+  isValidIsoDate,
+  isWorkingDay,
+  parseUtcDate,
+} from './calendar.js';
+import {
+  ExactDecimal,
+  type ExactDecimalValue,
+  formatFixedString,
+  formatMoneyString,
+  formatTrimmedDecimal,
+  parseStrictDecimal,
+  roundMoney,
+} from './decimalUtils.js';
+
+export const MVP_ENGINE_VERSION = '1.0.0-mvp';
+export const MVP_ROUNDING_RULE =
+  'Decimal (ROUND_HALF_UP до 0,01 ₽; итог = сумма округлённых статей)';
+
+const MAX_HORIZON_DAYS = 1825; // 5 years guard against infinite loops (S05)
+const MAX_DAILY_LOAD_DAYS = 365; // Cap serialized daily array for very long schedules
+
+const STATUS_LABELS: Record<CalculationStatus, string> = {
+  complete: 'Расчёт полный',
+  preliminary: 'Предварительная оценка (неполные данные)',
+  infeasible: 'Нарушение ограничений (срок или ресурсы не выполняются)',
+  invalid: 'Ошибка входных параметров',
+};
+
+function computeScenarioHash(scenario: ScenarioRecord): string {
+  const payload = {
+    plannedStartDate: scenario.plannedStartDate,
+    contractualFinishDate: scenario.contractualFinishDate,
+    workWeekDays: scenario.workWeekDays,
+    holidays: scenario.holidays,
+    taxBasis: scenario.taxBasis,
+    fixedOverhead: scenario.fixedOverhead,
+    monthlyOverhead: scenario.monthlyOverhead,
+    otherDirectCost: scenario.otherDirectCost,
+    reservePct: scenario.reservePct,
+    targetMarginPct: scenario.targetMarginPct,
+    fronts: scenario.fronts,
+    milestones: scenario.milestones,
+    resourcePools: scenario.resourcePools,
+    operations: scenario.operations,
+    dependencies: scenario.dependencies,
+  };
+  return crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+}
+
+function getYearMonth(isoDate: string): string {
+  return isoDate.slice(0, 7);
+}
+
+function buildMonthsRange(startIso: string, endIso: string): string[] {
+  if (diffCalendarDays(startIso, endIso) < 0) {
+    return [getYearMonth(startIso)];
+  }
+  const start = parseUtcDate(startIso);
+  const end = parseUtcDate(endIso);
+  let y = start.getUTCFullYear();
+  let m = start.getUTCMonth() + 1;
+  const endY = end.getUTCFullYear();
+  const endM = end.getUTCMonth() + 1;
+
+  const months: string[] = [];
+  while (y < endY || (y === endY && m <= endM)) {
+    months.push(`${y}-${String(m).padStart(2, '0')}`);
+    m += 1;
+    if (m > 12) {
+      m = 1;
+      y += 1;
+    }
+    if (months.length > 72) break;
+  }
+  return months;
+}
+
+function addWorkingDays(
+  fromIso: string,
+  workingDays: number,
+  workWeekDays: ScenarioRecord['workWeekDays'],
+  holidaysSet: ReadonlySet<string>,
+): string {
+  let cursor = fromIso;
+  let added = 0;
+  let guard = 0;
+  while (added < workingDays && guard < MAX_HORIZON_DAYS) {
+    cursor = addCalendarDays(cursor, 1);
+    if (isWorkingDay(cursor, workWeekDays, holidaysSet)) {
+      added += 1;
+    }
+    guard += 1;
+  }
+  return cursor;
+}
+
+function computeWorkIntervals(workDates: string[]): WorkInterval[] {
+  if (workDates.length === 0) return [];
+  const intervals: WorkInterval[] = [];
+  let start = workDates[0];
+  let prev = workDates[0];
+  let shifts = 1;
+
+  for (let i = 1; i < workDates.length; i += 1) {
+    const cur = workDates[i];
+    if (diffCalendarDays(prev, cur) === 1) {
+      prev = cur;
+      shifts += 1;
+    } else {
+      intervals.push({ startDate: start, endDate: prev, shifts });
+      start = cur;
+      prev = cur;
+      shifts = 1;
+    }
+  }
+  intervals.push({ startDate: start, endDate: prev, shifts });
+  return intervals;
+}
+
+function buildRollups(
+  scheduledOps: ScheduledOperationResult[],
+  level: 'section' | 'group',
+): GroupScheduleRollup[] {
+  const buckets = new Map<string, ScheduledOperationResult[]>();
+  for (const op of scheduledOps) {
+    const key = level === 'section' ? op.section : `${op.section}::${op.groupLabel}`;
+    const arr = buckets.get(key) ?? [];
+    arr.push(op);
+    buckets.set(key, arr);
+  }
+
+  const rollups: GroupScheduleRollup[] = [];
+  for (const [key, ops] of buckets.entries()) {
+    const first = ops[0];
+    let minStart: string | null = null;
+    let maxFinish: string | null = null;
+    const monthWorkDaySets = new Map<string, Set<string>>();
+    let totalWorkShifts = 0;
+
+    // Unit safety check (I02): only sum volume if all ops have identical normalized unit
+    const distinctUnits = new Set(ops.map((o) => o.unit.trim().toLowerCase()));
+    const homogeneousUnit = distinctUnits.size === 1 ? first.unit : null;
+    let volumeSum = new ExactDecimal(0);
+    let revSum = new ExactDecimal(0);
+    let directCostSum: ExactDecimalValue | null = new ExactDecimal(0);
+
+    for (const op of ops) {
+      if (op.startDate && (!minStart || diffCalendarDays(minStart, op.startDate) < 0)) {
+        minStart = op.startDate;
+      }
+      if (op.finishDate && (!maxFinish || diffCalendarDays(maxFinish, op.finishDate) > 0)) {
+        maxFinish = op.finishDate;
+      }
+      totalWorkShifts += op.workShifts ?? 0;
+
+      for (const wd of op.workDates) {
+        const ym = getYearMonth(wd);
+        const set = monthWorkDaySets.get(ym) ?? new Set<string>();
+        set.add(wd);
+        monthWorkDaySets.set(ym, set);
+      }
+
+      if (homogeneousUnit !== null) {
+        const v = parseStrictDecimal(op.volume);
+        if (v) volumeSum = volumeSum.plus(v);
+      }
+
+      const rev = parseStrictDecimal(op.contractRevenue);
+      if (rev) revSum = revSum.plus(rev);
+
+      if (directCostSum !== null) {
+        const cPiece = op.costPiecework !== null ? parseStrictDecimal(op.costPiecework) : null;
+        const cSal = op.allocatedSalaryCost !== null ? parseStrictDecimal(op.allocatedSalaryCost) : null;
+        const cMat = op.costMaterial !== null ? parseStrictDecimal(op.costMaterial) : null;
+        if (cPiece === null || cSal === null || cMat === null) {
+          directCostSum = null;
+        } else {
+          directCostSum = directCostSum.plus(cPiece).plus(cSal).plus(cMat);
+        }
+      }
+    }
+
+    const activeMonths = Array.from(monthWorkDaySets.keys()).sort();
+    const occupiedMonthIntervals = activeMonths.map((month) => {
+      const workDays = monthWorkDaySets.get(month)?.size ?? 0;
+      return {
+        month,
+        workDays,
+        isPartial: workDays < 15,
+      };
+    });
+
+    rollups.push({
+      key,
+      level,
+      section: first.section,
+      label: level === 'section' ? first.section : first.groupLabel,
+      operationIds: ops.map((o) => o.operationId),
+      startDate: minStart,
+      finishDate: maxFinish,
+      activeMonths,
+      occupiedMonthIntervals,
+      totalWorkShifts,
+      unit: homogeneousUnit,
+      totalVolume: homogeneousUnit !== null ? formatTrimmedDecimal(volumeSum, 3) : null,
+      contractRevenue: formatMoneyString(revSum),
+      internalDirectCost: directCostSum !== null ? formatMoneyString(directCostSum) : null,
+    });
+  }
+
+  return rollups;
+}
+
+function buildInvalidMvpSnapshot(
+  scenario: ScenarioRecord,
+  inputHash: string,
+  calculatedAt: string,
+  requestSeq: number | null,
+  diagnostics: DiagnosticMessage[],
+  missingFields: MissingFieldInfo[],
+): MvpCalculationSnapshot {
+  return {
+    id: `snap_${crypto.randomUUID().slice(0, 10)}`,
+    scenarioId: scenario.id,
+    projectId: scenario.projectId,
+    estimateVersionId: scenario.estimateVersionId,
+    engineVersion: MVP_ENGINE_VERSION,
+    inputHash,
+    calculatedAt,
+    requestSeq,
+    status: 'invalid',
+    statusLabel: STATUS_LABELS.invalid,
+    isComplete: false,
+    missingFields,
+    diagnostics,
+    assumptions: [],
+    schedule: {
+      plannedStartDate: scenario.plannedStartDate,
+      workStartDate: null,
+      workFinishDate: null,
+      contractualFinishDate: scenario.contractualFinishDate,
+      calendarDurationDays: null,
+      totalWorkShifts: 0,
+      calendarDelayDays: null,
+      meetsDeadline: null,
+      peakHeadcount: 0,
+      peakHeadcountDate: null,
+      totalAvailableHeadcount: 0,
+      maxDeficitHeadcount: 0,
+      totalProductivePersonHours: '0',
+      scheduledOperations: [],
+      sectionRollups: [],
+      groupRollups: [],
+      milestones: scenario.milestones,
+      dailyLoad: [],
+      dailyLoadTruncated: false,
+      monthsAxis: isValidIsoDate(scenario.plannedStartDate)
+        ? [getYearMonth(scenario.plannedStartDate)]
+        : [],
+    },
+    economics: {
+      currency: 'RUB',
+      taxBasis: scenario.taxBasis,
+      revenueWork: '0.00',
+      revenueMaterial: '0.00',
+      revenueCombined: '0.00',
+      revenueTotal: '0.00',
+      informationalCustomerMaterial: '0.00',
+      costPiecework: null,
+      costSalary: null,
+      costSalaryUnallocatedIdle: null,
+      costMaterial: null,
+      costOverheadFixed: '0.00',
+      costOverheadTime: null,
+      costOverheadTotal: null,
+      costOther: '0.00',
+      costBaseBeforeReserve: null,
+      costReserve: null,
+      costTotal: null,
+      knownCostSubtotal: '0.00',
+      grossContributionBeforeOverhead: null,
+      profit: null,
+      marginPct: null,
+      markupPct: null,
+      requiredContractPrice: null,
+      priceDeltaToTarget: null,
+      bySection: [],
+      roundingRule: MVP_ROUNDING_RULE,
+    },
+    allocationAudit: {
+      checkedLines: 0,
+      unbalancedCount: 0,
+      items: [],
+    },
+  };
+}
+
+/**
+ * Verify DAG and detect cycles using Kahn's topological sort (S05).
+ */
+function checkDagAndComputeDownstreamDepth(
+  operations: ScenarioOperation[],
+  dependencies: ScenarioRecord['dependencies'],
+): { valid: boolean; cycleNodes: string[]; downstreamDepth: Map<string, number> } {
+  const opIds = new Set(operations.map((o) => o.id));
+  const inDegree = new Map<string, number>();
+  const adj = new Map<string, string[]>();
+
+  for (const op of operations) {
+    inDegree.set(op.id, 0);
+    adj.set(op.id, []);
+  }
+
+  for (const dep of dependencies) {
+    if (!opIds.has(dep.predecessorId) || !opIds.has(dep.successorId)) {
+      continue;
+    }
+    adj.get(dep.predecessorId)!.push(dep.successorId);
+    inDegree.set(dep.successorId, (inDegree.get(dep.successorId) ?? 0) + 1);
+  }
+
+  const queue: string[] = [];
+  for (const [id, deg] of inDegree.entries()) {
+    if (deg === 0) queue.push(id);
+  }
+
+  const topoOrder: string[] = [];
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    topoOrder.push(cur);
+    for (const next of adj.get(cur) ?? []) {
+      const nd = (inDegree.get(next) ?? 0) - 1;
+      inDegree.set(next, nd);
+      if (nd === 0) queue.push(next);
+    }
+  }
+
+  if (topoOrder.length !== operations.length) {
+    const cycleNodes = operations
+      .filter((o) => (inDegree.get(o.id) ?? 0) > 0)
+      .map((o) => `${o.code || o.id} (${o.label})`);
+    return { valid: false, cycleNodes, downstreamDepth: new Map() };
+  }
+
+  // Compute longest downstream chain length for deterministic critical-first priority
+  const downstreamDepth = new Map<string, number>();
+  for (let i = topoOrder.length - 1; i >= 0; i -= 1) {
+    const id = topoOrder[i];
+    let maxChild = 0;
+    for (const next of adj.get(id) ?? []) {
+      const childDepth = (downstreamDepth.get(next) ?? 0) + 1;
+      if (childDepth > maxChild) maxChild = childDepth;
+    }
+    downstreamDepth.set(id, maxChild);
+  }
+
+  return { valid: true, cycleNodes: [], downstreamDepth };
+}
+
+function auditAllocations(
+  operations: ScenarioOperation[],
+  estimateVersion?: EstimateVersion | null,
+): MvpCalculationSnapshot['allocationAudit'] {
+  if (!estimateVersion) {
+    return { checkedLines: 0, unbalancedCount: 0, items: [] };
+  }
+  const lineMap = new Map(estimateVersion.lines.map((l) => [l.id, l]));
+  const qtyByLine = new Map<string, ExactDecimalValue>();
+  const valByLine = new Map<string, ExactDecimalValue>();
+
+  for (const op of operations) {
+    for (const alloc of op.allocations) {
+      const q = parseStrictDecimal(alloc.quantityShare) ?? new ExactDecimal(0);
+      const cf = parseStrictDecimal(alloc.conversionFactor) ?? new ExactDecimal(1);
+      const lineQty = cf.gt(0) ? q.div(cf) : q;
+      qtyByLine.set(
+        alloc.estimateLineId,
+        (qtyByLine.get(alloc.estimateLineId) ?? new ExactDecimal(0)).plus(lineQty),
+      );
+      const w = parseStrictDecimal(alloc.contractWorkValue) ?? new ExactDecimal(0);
+      const m = parseStrictDecimal(alloc.contractMaterialValue) ?? new ExactDecimal(0);
+      const c = parseStrictDecimal(alloc.contractCombinedValue) ?? new ExactDecimal(0);
+      valByLine.set(
+        alloc.estimateLineId,
+        (valByLine.get(alloc.estimateLineId) ?? new ExactDecimal(0)).plus(w).plus(m).plus(c),
+      );
+    }
+  }
+
+  const items: AllocationAuditItem[] = [];
+  let unbalancedCount = 0;
+
+  for (const [lineId, allocQty] of qtyByLine.entries()) {
+    const line = lineMap.get(lineId);
+    if (!line) continue;
+    const expectedQty = parseStrictDecimal(line.quantity) ?? new ExactDecimal(0);
+    const expectedW = parseStrictDecimal(line.workTotal) ?? new ExactDecimal(0);
+    const expectedM =
+      line.supplyMode === 'customer_supplied'
+        ? new ExactDecimal(0)
+        : (parseStrictDecimal(line.materialTotal) ?? new ExactDecimal(0));
+    const expectedC = parseStrictDecimal(line.combinedTotal) ?? new ExactDecimal(0);
+    const expectedVal = roundMoney(expectedW.plus(expectedM).plus(expectedC));
+    const allocVal = roundMoney(valByLine.get(lineId) ?? new ExactDecimal(0));
+
+    const qtyOk = expectedQty.minus(allocQty).abs().lte(new ExactDecimal('0.01'));
+    const valOk = expectedVal.minus(allocVal).abs().lte(new ExactDecimal('0.05'));
+    const isBalanced = qtyOk && valOk;
+    if (!isBalanced) unbalancedCount += 1;
+
+    items.push({
+      estimateLineId: lineId,
+      logicalLineKey: line.logicalLineKey,
+      expectedQuantity: formatTrimmedDecimal(expectedQty, 3),
+      allocatedQuantity: formatTrimmedDecimal(allocQty, 3),
+      expectedValue: formatMoneyString(expectedVal),
+      allocatedValue: formatMoneyString(allocVal),
+      isBalanced,
+    });
+  }
+
+  return {
+    checkedLines: items.length,
+    unbalancedCount,
+    items,
+  };
+}
+
+/**
+ * Pure deterministic multi-operation MVP calculation engine (P2/P3/P4).
+ * Single source of truth for schedule, daily headcount, economics, baselines, and exports.
+ * Zero side effects; zero HTTP/UI/LLM/DB dependencies.
+ */
+export function calculateMvpScenario(
+  scenario: ScenarioRecord,
+  options?: {
+    calculatedAt?: string;
+    requestSeq?: number | null;
+    estimateVersion?: EstimateVersion | null;
+  },
+): MvpCalculationSnapshot {
+  const calculatedAt = options?.calculatedAt ?? new Date().toISOString();
+  const requestSeq = options?.requestSeq ?? null;
+  const inputHash = computeScenarioHash(scenario);
+
+  const diagnostics: DiagnosticMessage[] = [];
+  const missingFields: MissingFieldInfo[] = [];
+  const assumptions: string[] = [
+    scenario.taxBasis === 'without_vat'
+      ? 'Единая налоговая база расчёта: все суммы сопоставлены без НДС.'
+      : 'Единая налоговая база расчёта: все суммы сопоставлены с НДС 20%.',
+    'Эвристический ресурсный планировщик (FS + лаг, ограниченные пулы бригад и фронты работ, без двойного бронирования; глобальный оптимум не обещается).',
+    'Точная десятичная арифметика (Decimal, ROUND_HALF_UP до 0,01 ₽); неизвестные значения не заменяются нулями.',
+  ];
+
+  // 1. Validate scenario-level inputs
+  if (!isValidIsoDate(scenario.plannedStartDate)) {
+    diagnostics.push({
+      code: 'INVALID_START_DATE',
+      severity: 'error',
+      field: 'plannedStartDate',
+      message: 'Дата планового старта проекта должна быть в формате ГГГГ-ММ-ДД.',
+    });
+  }
+  if (scenario.contractualFinishDate && !isValidIsoDate(scenario.contractualFinishDate)) {
+    diagnostics.push({
+      code: 'INVALID_CONTRACT_FINISH',
+      severity: 'error',
+      field: 'contractualFinishDate',
+      message: 'Дата договорного окончания должна быть в формате ГГГГ-ММ-ДД.',
+    });
+  }
+
+  const fixedOverhead = parseStrictDecimal(scenario.fixedOverhead);
+  const monthlyOverhead = parseStrictDecimal(scenario.monthlyOverhead);
+  const otherDirectCost = parseStrictDecimal(scenario.otherDirectCost);
+  const reservePct = parseStrictDecimal(scenario.reservePct);
+  const targetMarginPct = parseStrictDecimal(scenario.targetMarginPct);
+
+  if (!fixedOverhead || fixedOverhead.lt(0)) {
+    diagnostics.push({
+      code: 'INVALID_FIXED_OVERHEAD',
+      severity: 'error',
+      field: 'fixedOverhead',
+      message: 'Фиксированные накладные должны быть ≥ 0.',
+    });
+  }
+  if (!monthlyOverhead || monthlyOverhead.lt(0)) {
+    diagnostics.push({
+      code: 'INVALID_MONTHLY_OVERHEAD',
+      severity: 'error',
+      field: 'monthlyOverhead',
+      message: 'Временные накладные в месяц должны быть ≥ 0.',
+    });
+  }
+  if (!otherDirectCost || otherDirectCost.lt(0)) {
+    diagnostics.push({
+      code: 'INVALID_OTHER_COST',
+      severity: 'error',
+      field: 'otherDirectCost',
+      message: 'Прочие прямые расходы должны быть ≥ 0.',
+    });
+  }
+  if (!reservePct || reservePct.lt(0) || reservePct.gt(100)) {
+    diagnostics.push({
+      code: 'INVALID_RESERVE_PCT',
+      severity: 'error',
+      field: 'reservePct',
+      message: 'Резерв должен быть от 0% до 100%.',
+    });
+  }
+  if (!targetMarginPct || targetMarginPct.lt(0) || targetMarginPct.gte(100)) {
+    diagnostics.push({
+      code: 'INVALID_TARGET_MARGIN',
+      severity: 'error',
+      field: 'targetMarginPct',
+      message: 'Целевая маржа должна быть ≥ 0% и строго меньше 100% (иначе деление на ноль).',
+    });
+  }
+
+  // Validate calendar has at least one working day in next 60 days (S05 empty calendar guard)
+  const holidaysSet = new Set(scenario.holidays.filter((h) => isValidIsoDate(h)));
+  if (isValidIsoDate(scenario.plannedStartDate)) {
+    let foundWorkday = false;
+    for (let i = 0; i < 60; i += 1) {
+      if (isWorkingDay(addCalendarDays(scenario.plannedStartDate, i), scenario.workWeekDays, holidaysSet)) {
+        foundWorkday = true;
+        break;
+      }
+    }
+    if (!foundWorkday) {
+      diagnostics.push({
+        code: 'EMPTY_CALENDAR',
+        severity: 'error',
+        field: 'holidays',
+        message: 'В рабочем календаре отсутствуют рабочие дни в ближайшие 60 дней.',
+      });
+    }
+  }
+
+  // Validate dependencies & DAG cycles (S05)
+  const opById = new Map(scenario.operations.map((o) => [o.id, o]));
+  for (const dep of scenario.dependencies) {
+    if (dep.predecessorId === dep.successorId) {
+      diagnostics.push({
+        code: 'SELF_DEPENDENCY',
+        severity: 'error',
+        field: 'dependencies',
+        message: `Операция «${opById.get(dep.predecessorId)?.label ?? dep.predecessorId}» ссылается сама на себя.`,
+      });
+    } else if (!opById.has(dep.predecessorId) || !opById.has(dep.successorId)) {
+      diagnostics.push({
+        code: 'BROKEN_DEPENDENCY',
+        severity: 'error',
+        field: 'dependencies',
+        message: 'Обнаружена зависимость на несуществующую операцию в сценарии.',
+      });
+    }
+  }
+
+  const dagCheck = checkDagAndComputeDownstreamDepth(scenario.operations, scenario.dependencies);
+  if (!dagCheck.valid) {
+    diagnostics.push({
+      code: 'DEPENDENCY_CYCLE',
+      severity: 'error',
+      field: 'dependencies',
+      message: `Обнаружен цикл технологических зависимостей: ${dagCheck.cycleNodes.join(' → ')}. Исправьте связи перед расчётом.`,
+    });
+  }
+
+  // Validate operation numeric parameters
+  for (const op of scenario.operations) {
+    const vol = parseStrictDecimal(op.volume);
+    if (!vol || vol.lt(0)) {
+      diagnostics.push({
+        code: 'INVALID_OP_VOLUME',
+        severity: 'error',
+        field: `operation.${op.id}.volume`,
+        message: `Операция «${op.label}»: некорректный объём.`,
+      });
+    }
+    if (op.normPerShift !== null) {
+      const norm = parseStrictDecimal(op.normPerShift);
+      if (!norm || norm.lte(0)) {
+        diagnostics.push({
+          code: 'INVALID_OP_NORM',
+          severity: 'error',
+          field: `operation.${op.id}.normPerShift`,
+          message: `Операция «${op.label}»: норма выработки должна быть > 0 (или не задана).`,
+        });
+      }
+    }
+    const eff = parseStrictDecimal(op.efficiencyFactor);
+    if (!eff || eff.lte(0)) {
+      diagnostics.push({
+        code: 'INVALID_OP_EFF',
+        severity: 'error',
+        field: `operation.${op.id}.efficiencyFactor`,
+        message: `Операция «${op.label}»: коэффициент производительности должен быть > 0.`,
+      });
+    }
+    const sh = parseStrictDecimal(op.shiftHours);
+    if (!sh || sh.lte(0) || sh.gt(24)) {
+      diagnostics.push({
+        code: 'INVALID_OP_SHIFT',
+        severity: 'error',
+        field: `operation.${op.id}.shiftHours`,
+        message: `Операция «${op.label}»: длительность смены должна быть от 0 до 24 ч.`,
+      });
+    }
+    if (!Number.isInteger(op.assignedCrews) || op.assignedCrews < 1) {
+      diagnostics.push({
+        code: 'INVALID_OP_CREWS',
+        severity: 'error',
+        field: `operation.${op.id}.assignedCrews`,
+        message: `Операция «${op.label}»: число бригад должно быть ≥ 1.`,
+      });
+    }
+  }
+
+  if (diagnostics.some((d) => d.severity === 'error')) {
+    return buildInvalidMvpSnapshot(
+      scenario,
+      inputHash,
+      calculatedAt,
+      requestSeq,
+      diagnostics,
+      missingFields,
+    );
+  }
+
+  // 2. Build lookup maps
+  const frontById = new Map(scenario.fronts.map((f) => [f.id, f]));
+  const milestoneById = new Map(scenario.milestones.map((m) => [m.id, m]));
+  const poolById = new Map(scenario.resourcePools.map((p) => [p.id, p]));
+  const predsByOpId = new Map<string, ScenarioRecord['dependencies']>();
+  for (const dep of scenario.dependencies) {
+    const arr = predsByOpId.get(dep.successorId) ?? [];
+    arr.push(dep);
+    predsByOpId.set(dep.successorId, arr);
+  }
+
+  // Prepare per-operation state for resource-constrained scheduling
+  interface OpSimState {
+    op: ScenarioOperation;
+    volume: ExactDecimalValue;
+    remainingVolume: ExactDecimalValue;
+    effectiveOutputPerShift: ExactDecimalValue | null;
+    personHoursPerUnit: ExactDecimalValue | null;
+    totalProductivePersonHours: ExactDecimalValue | null;
+    crewSize: number;
+    frontCap: number;
+    frontLimited: boolean;
+    poolLimited: boolean;
+    canSchedule: boolean;
+    done: boolean;
+    startDate: string | null;
+    finishDate: string | null;
+    workDates: string[];
+    maxActiveCrews: number;
+    delayedByMilestone: string | null;
+    delayedByPredecessor: string | null;
+    productiveHoursDone: ExactDecimalValue;
+  }
+
+  const simStates = new Map<string, OpSimState>();
+  let anyUnschedulableOp = false;
+
+  for (const op of scenario.operations) {
+    const vol = parseStrictDecimal(op.volume)!;
+    const eff = parseStrictDecimal(op.efficiencyFactor)!;
+    const sh = parseStrictDecimal(op.shiftHours)!;
+    const pool = op.resourcePoolId ? poolById.get(op.resourcePoolId) ?? null : null;
+    const crewSize = pool ? pool.crewSize : op.crewSize;
+    const front = op.frontId ? frontById.get(op.frontId) ?? null : null;
+
+    let frontCap = Number.POSITIVE_INFINITY;
+    if (op.maxCrewsByFront !== null) frontCap = Math.min(frontCap, op.maxCrewsByFront);
+    if (front && front.maxCrews !== null) frontCap = Math.min(frontCap, front.maxCrews);
+    const frontLimited = op.assignedCrews > frontCap;
+
+    let canSchedule = true;
+    let effectiveOutputPerShift: ExactDecimalValue | null = null;
+    let personHoursPerUnit: ExactDecimalValue | null = null;
+    let totalProductivePersonHours: ExactDecimalValue | null = null;
+
+    if (op.normPerShift === null) {
+      canSchedule = false;
+      anyUnschedulableOp = true;
+      missingFields.push({
+        field: `operation.${op.id}.normPerShift`,
+        label: `Норма выработки (${op.label})`,
+      });
+      diagnostics.push({
+        code: 'MISSING_NORM',
+        severity: 'warning',
+        field: `operation.${op.id}.normPerShift`,
+        message: `Операция «${op.label}»: не задана норма выработки — сроки не рассчитаны.`,
+      });
+    } else {
+      const norm = parseStrictDecimal(op.normPerShift)!;
+      effectiveOutputPerShift = norm.mul(eff);
+      personHoursPerUnit = new ExactDecimal(crewSize).mul(sh).div(effectiveOutputPerShift);
+      totalProductivePersonHours = vol.mul(personHoursPerUnit);
+    }
+
+    if (pool && pool.availableCrews <= 0 && vol.gt(0)) {
+      canSchedule = false;
+      anyUnschedulableOp = true;
+      diagnostics.push({
+        code: 'UNAVAILABLE_POOL',
+        severity: 'warning',
+        field: `pool.${pool.id}`,
+        message: `Пул «${pool.name}» имеет 0 доступных бригад — операция «${op.label}» не может быть выполнена.`,
+      });
+    }
+
+    if (frontLimited) {
+      diagnostics.push({
+        code: 'FRONT_CAPACITY_LIMITED',
+        severity: 'warning',
+        field: `operation.${op.id}.maxCrewsByFront`,
+        message: `Операция «${op.label}»: фронт ограничивает число бригад до ${frontCap} (назначено ${op.assignedCrews}).`,
+      });
+    }
+
+    if (op.normSource === 'ai_suggested' || op.normSource === 'estimated_from_analog') {
+      diagnostics.push({
+        code: 'PRELIMINARY_NORM_SOURCE',
+        severity: 'info',
+        field: `operation.${op.id}.normPerShift`,
+        message: `Операция «${op.label}»: используется неподтверждённая норма (${op.normSource === 'ai_suggested' ? 'предложение ИИ' : 'аналог'}).`,
+      });
+    }
+
+    simStates.set(op.id, {
+      op,
+      volume: vol,
+      remainingVolume: vol,
+      effectiveOutputPerShift,
+      personHoursPerUnit,
+      totalProductivePersonHours,
+      crewSize,
+      frontCap,
+      frontLimited,
+      poolLimited: false,
+      canSchedule,
+      done: vol.eq(0),
+      startDate: null,
+      finishDate: null,
+      workDates: [],
+      maxActiveCrews: 0,
+      delayedByMilestone: null,
+      delayedByPredecessor: null,
+      productiveHoursDone: new ExactDecimal(0),
+    });
+  }
+
+  // 3. Forward Resource-Constrained Heuristic Scheduler (P3: S01-S06)
+  const totalAvailableHeadcount = scenario.resourcePools.reduce(
+    (acc, p) => acc + p.availableCrews * p.crewSize,
+    0,
+  );
+
+  // Track pool usage spans & max simultaneous crews for exact salary calculation (C03, C04)
+  const poolFirstDate = new Map<string, string>();
+  const poolLastDate = new Map<string, string>();
+  const poolMaxSimultaneousCrews = new Map<string, number>();
+
+  const dailyRawMap = new Map<string, DailyProjectLoad>();
+  let horizonExceeded = false;
+  let scannedDays = 0;
+  let cursor = scenario.plannedStartDate;
+
+  const schedulableStates = Array.from(simStates.values()).filter((s) => s.canSchedule && !s.done);
+
+  while (schedulableStates.some((s) => !s.done)) {
+    if (scannedDays >= MAX_HORIZON_DAYS) {
+      horizonExceeded = true;
+      diagnostics.push({
+        code: 'HORIZON_EXCEEDED',
+        severity: 'warning',
+        message:
+          'Горизонт планирования превысил 5 лет: часть операций не завершена (проверьте доступность пулов, вехи или нормы).',
+      });
+      break;
+    }
+
+    const workday = isWorkingDay(cursor, scenario.workWeekDays, holidaysSet);
+    const byTrade: Record<string, number> = {};
+    const byPool: Record<string, number> = {};
+    const activeOperationIds: string[] = [];
+
+    // Compute available pool crews on date cursor
+    const poolAvailToday = new Map<string, number>();
+    let availableHeadcountToday = 0;
+    for (const pool of scenario.resourcePools) {
+      const afterStart =
+        !pool.availabilityStart || diffCalendarDays(pool.availabilityStart, cursor) >= 0;
+      const beforeEnd =
+        !pool.availabilityEnd || diffCalendarDays(cursor, pool.availabilityEnd) >= 0;
+      const avail = afterStart && beforeEnd ? pool.availableCrews : 0;
+      poolAvailToday.set(pool.id, avail);
+      availableHeadcountToday += avail * pool.crewSize;
+    }
+
+    const frontAvailToday = new Map<string, number>();
+    for (const front of scenario.fronts) {
+      const released =
+        !front.releaseDate || diffCalendarDays(front.releaseDate, cursor) >= 0;
+      frontAvailToday.set(
+        front.id,
+        released ? (front.maxCrews ?? Number.POSITIVE_INFINITY) : 0,
+      );
+    }
+
+    let totalHeadcountToday = 0;
+    let deficitHeadcountToday = 0;
+
+    if (workday) {
+      // Find all ready operations for date `cursor`
+      const ready: Array<{ state: OpSimState; earliest: string }> = [];
+
+      for (const st of schedulableStates) {
+        if (st.done) continue;
+
+        let earliest = scenario.plannedStartDate;
+        let predsSatisfied = true;
+
+        // Check FS predecessors
+        const preds = predsByOpId.get(st.op.id) ?? [];
+        for (const dep of preds) {
+          const predSt = simStates.get(dep.predecessorId);
+          if (!predSt) continue;
+          if (!predSt.done) {
+            predsSatisfied = false;
+            break;
+          }
+          if (predSt.finishDate) {
+            let allowedAfterPred: string;
+            if (dep.lagDays <= 0) {
+              allowedAfterPred = addCalendarDays(predSt.finishDate, 1);
+            } else if (dep.lagCalendar === 'work') {
+              allowedAfterPred = addCalendarDays(
+                addWorkingDays(predSt.finishDate, dep.lagDays, scenario.workWeekDays, holidaysSet),
+                1,
+              );
+            } else {
+              allowedAfterPred = addCalendarDays(predSt.finishDate, dep.lagDays + 1);
+            }
+            if (diffCalendarDays(earliest, allowedAfterPred) > 0) {
+              earliest = allowedAfterPred;
+              st.delayedByPredecessor = predSt.op.label;
+            }
+          }
+        }
+
+        if (!predsSatisfied) continue;
+
+        // Check front release date ("доступно с даты")
+        const front = st.op.frontId ? frontById.get(st.op.frontId) : null;
+        if (front?.releaseDate && diffCalendarDays(earliest, front.releaseDate) > 0) {
+          earliest = front.releaseDate;
+        }
+
+        // Check linked milestones ("доступно с даты" per S02)
+        for (const msId of st.op.milestoneIds) {
+          const ms = milestoneById.get(msId);
+          if (ms && diffCalendarDays(earliest, ms.date) > 0) {
+            earliest = ms.date;
+            st.delayedByMilestone = `${ms.name} (${ms.date})`;
+          }
+        }
+
+        if (diffCalendarDays(earliest, cursor) >= 0) {
+          ready.push({ state: st, earliest });
+        }
+      }
+
+      // Deterministic priority: (1) longer downstream chain, (2) earlier earliestStart, (3) stable ID
+      ready.sort((a, b) => {
+        const depthDiff =
+          (dagCheck.downstreamDepth.get(b.state.op.id) ?? 0) -
+          (dagCheck.downstreamDepth.get(a.state.op.id) ?? 0);
+        if (depthDiff !== 0) return depthDiff;
+        const dateDiff = diffCalendarDays(b.earliest, a.earliest);
+        if (dateDiff !== 0) return dateDiff;
+        return a.state.op.id.localeCompare(b.state.op.id);
+      });
+
+      const poolUsedToday = new Map<string, number>();
+
+      for (const { state: st } of ready) {
+        const desiredCrews = Math.min(st.op.assignedCrews, st.frontCap);
+        let frontRemaining = st.op.frontId
+          ? (frontAvailToday.get(st.op.frontId) ?? Number.POSITIVE_INFINITY)
+          : Number.POSITIVE_INFINITY;
+        if (st.op.maxCrewsByFront !== null) {
+          frontRemaining = Math.min(frontRemaining, st.op.maxCrewsByFront);
+        }
+
+        const poolId = st.op.resourcePoolId;
+        const poolRemaining = poolId
+          ? (poolAvailToday.get(poolId) ?? 0)
+          : Number.POSITIVE_INFINITY;
+
+        const grantedCrews = Math.min(desiredCrews, frontRemaining, poolRemaining);
+
+        if (grantedCrews < desiredCrews) {
+          if (poolId && poolRemaining < desiredCrews) {
+            st.poolLimited = true;
+          }
+          deficitHeadcountToday += (desiredCrews - Math.max(0, grantedCrews)) * st.crewSize;
+        }
+
+        if (grantedCrews >= 1 && st.effectiveOutputPerShift && st.personHoursPerUnit) {
+          // Deduct from pool & front for today -> guarantees zero double booking!
+          if (poolId) {
+            poolAvailToday.set(poolId, poolRemaining - grantedCrews);
+            const usedNow = (poolUsedToday.get(poolId) ?? 0) + grantedCrews;
+            poolUsedToday.set(poolId, usedNow);
+            if (!poolFirstDate.has(poolId)) poolFirstDate.set(poolId, cursor);
+            poolLastDate.set(poolId, cursor);
+            if (usedNow > (poolMaxSimultaneousCrews.get(poolId) ?? 0)) {
+              poolMaxSimultaneousCrews.set(poolId, usedNow);
+            }
+          }
+          if (st.op.frontId && Number.isFinite(frontRemaining)) {
+            frontAvailToday.set(st.op.frontId, frontRemaining - grantedCrews);
+          }
+
+          const dailyCap = st.effectiveOutputPerShift.mul(grantedCrews);
+          const doneToday = st.remainingVolume.gt(dailyCap) ? dailyCap : st.remainingVolume;
+          st.remainingVolume = st.remainingVolume.minus(doneToday);
+          st.productiveHoursDone = st.productiveHoursDone.plus(
+            doneToday.mul(st.personHoursPerUnit),
+          );
+
+          if (!st.startDate) st.startDate = cursor;
+          st.finishDate = cursor;
+          st.workDates.push(cursor);
+          if (grantedCrews > st.maxActiveCrews) st.maxActiveCrews = grantedCrews;
+          if (st.remainingVolume.lte(0)) {
+            st.remainingVolume = new ExactDecimal(0);
+            st.done = true;
+          }
+
+          const hc = grantedCrews * st.crewSize;
+          totalHeadcountToday += hc;
+          byTrade[st.op.trade] = (byTrade[st.op.trade] ?? 0) + hc;
+          if (poolId) {
+            byPool[poolId] = (byPool[poolId] ?? 0) + hc;
+          }
+          activeOperationIds.push(st.op.id);
+        }
+      }
+    }
+
+    dailyRawMap.set(cursor, {
+      date: cursor,
+      isWorkday: workday,
+      totalHeadcount: totalHeadcountToday,
+      availableHeadcount: availableHeadcountToday,
+      deficitHeadcount: deficitHeadcountToday,
+      byTrade,
+      byPool,
+      activeOperationIds,
+    });
+
+    cursor = addCalendarDays(cursor, 1);
+    scannedDays += 1;
+  }
+
+  // 4. Overall Schedule Bounds & Daily Timeline
+  let workStartDate: string | null = null;
+  let workFinishDate: string | null = null;
+  let totalWorkShifts = 0;
+  let totalProductivePersonHours = new ExactDecimal(0);
+
+  for (const st of simStates.values()) {
+    if (st.startDate && (!workStartDate || diffCalendarDays(workStartDate, st.startDate) < 0)) {
+      workStartDate = st.startDate;
+    }
+    if (st.finishDate && (!workFinishDate || diffCalendarDays(workFinishDate, st.finishDate) > 0)) {
+      workFinishDate = st.finishDate;
+    }
+    totalWorkShifts += st.workDates.length;
+    if (st.totalProductivePersonHours) {
+      totalProductivePersonHours = totalProductivePersonHours.plus(st.totalProductivePersonHours);
+    }
+  }
+
+  const calendarDurationDays =
+    workStartDate && workFinishDate ? inclusiveCalendarDays(workStartDate, workFinishDate) : null;
+
+  let calendarDelayDays: number | null = null;
+  let meetsDeadline: boolean | null = null;
+  if (scenario.contractualFinishDate && workFinishDate && !anyUnschedulableOp && !horizonExceeded) {
+    calendarDelayDays = diffCalendarDays(scenario.contractualFinishDate, workFinishDate);
+    meetsDeadline = calendarDelayDays <= 0;
+    if (!meetsDeadline) {
+      diagnostics.push({
+        code: 'DEADLINE_EXCEEDED',
+        severity: 'warning',
+        field: 'contractualFinishDate',
+        message: `Прогнозное окончание (${workFinishDate}) позже договорного срока (${scenario.contractualFinishDate}) на ${calendarDelayDays} кал. дн.`,
+      });
+    }
+  } else if (scenario.contractualFinishDate && scenario.operations.length === 0) {
+    calendarDelayDays = 0;
+    meetsDeadline = true;
+  }
+
+  // Build daily load timeline from plannedStartDate to max(workFinishDate, contractualFinishDate)
+  let visualEnd = workFinishDate ?? scenario.plannedStartDate;
+  if (scenario.contractualFinishDate && diffCalendarDays(visualEnd, scenario.contractualFinishDate) > 0) {
+    visualEnd = scenario.contractualFinishDate;
+  }
+  const totalSpanDays = Math.max(1, inclusiveCalendarDays(scenario.plannedStartDate, visualEnd));
+  const dailyLoadTruncated = totalSpanDays > MAX_DAILY_LOAD_DAYS;
+  const daysToExport = Math.min(totalSpanDays, MAX_DAILY_LOAD_DAYS);
+
+  const dailyLoad: DailyProjectLoad[] = [];
+  let peakHeadcount = 0;
+  let peakHeadcountDate: string | null = null;
+  let maxDeficitHeadcount = 0;
+
+  for (let i = 0; i < daysToExport; i += 1) {
+    const iso = addCalendarDays(scenario.plannedStartDate, i);
+    const entry = dailyRawMap.get(iso) ?? {
+      date: iso,
+      isWorkday: isWorkingDay(iso, scenario.workWeekDays, holidaysSet),
+      totalHeadcount: 0,
+      availableHeadcount: totalAvailableHeadcount,
+      deficitHeadcount: 0,
+      byTrade: {},
+      byPool: {},
+      activeOperationIds: [],
+    };
+    if (entry.totalHeadcount > peakHeadcount) {
+      peakHeadcount = entry.totalHeadcount;
+      peakHeadcountDate = iso;
+    }
+    if (entry.deficitHeadcount > maxDeficitHeadcount) {
+      maxDeficitHeadcount = entry.deficitHeadcount;
+    }
+    dailyLoad.push(entry);
+  }
+
+  // Also check peak beyond truncated preview
+  for (const entry of dailyRawMap.values()) {
+    if (entry.totalHeadcount > peakHeadcount) {
+      peakHeadcount = entry.totalHeadcount;
+      peakHeadcountDate = entry.date;
+    }
+    if (entry.deficitHeadcount > maxDeficitHeadcount) {
+      maxDeficitHeadcount = entry.deficitHeadcount;
+    }
+  }
+
+  const monthsAxis = buildMonthsRange(scenario.plannedStartDate, visualEnd);
+
+  // 5. Economics — Revenue & Direct Costs (Exact Decimal, C01–C11)
+  let revenueWork = new ExactDecimal(0);
+  let revenueMaterial = new ExactDecimal(0);
+  let revenueCombined = new ExactDecimal(0);
+  let informationalCustomerMaterial = new ExactDecimal(0);
+
+  let costPieceworkTotal: ExactDecimalValue | null = new ExactDecimal(0);
+  let costMaterialTotal: ExactDecimalValue | null = new ExactDecimal(0);
+
+  const opPieceCostMap = new Map<string, ExactDecimalValue | null>();
+  const opMaterialCostMap = new Map<string, ExactDecimalValue | null>();
+  const opAllocatedSalaryMap = new Map<string, ExactDecimalValue | null>();
+
+  for (const st of simStates.values()) {
+    const { op } = st;
+    const rw = roundMoney(parseStrictDecimal(op.contractWorkTotal) ?? new ExactDecimal(0));
+    const rc = roundMoney(parseStrictDecimal(op.contractCombinedTotal) ?? new ExactDecimal(0));
+    let rm = new ExactDecimal(0);
+
+    if (op.supplyMode === 'customer_supplied') {
+      const infoMat = roundMoney(
+        parseStrictDecimal(op.informationalCustomerMaterial ?? op.contractMaterialTotal) ??
+          new ExactDecimal(0),
+      );
+      informationalCustomerMaterial = informationalCustomerMaterial.plus(infoMat);
+      rm = new ExactDecimal(0);
+    } else if (op.supplyMode === 'contractor_supplied') {
+      rm = roundMoney(parseStrictDecimal(op.contractMaterialTotal) ?? new ExactDecimal(0));
+    }
+
+    revenueWork = revenueWork.plus(rw);
+    revenueMaterial = revenueMaterial.plus(rm);
+    revenueCombined = revenueCombined.plus(rc);
+
+    // Piecework labor
+    if (op.paymentMode === 'piecework') {
+      opAllocatedSalaryMap.set(op.id, new ExactDecimal(0));
+      if (st.volume.eq(0)) {
+        opPieceCostMap.set(op.id, new ExactDecimal(0));
+      } else if (op.internalPieceRate === null) {
+        opPieceCostMap.set(op.id, null);
+        costPieceworkTotal = null;
+        missingFields.push({
+          field: `operation.${op.id}.internalPieceRate`,
+          label: `Сдельная ставка (${op.label})`,
+        });
+        diagnostics.push({
+          code: 'MISSING_PIECE_RATE',
+          severity: 'warning',
+          field: `operation.${op.id}.internalPieceRate`,
+          message: `Операция «${op.label}»: не указана внутренняя сдельная ставка (не приравнена к 0).`,
+        });
+      } else {
+        const rate = parseStrictDecimal(op.internalPieceRate)!;
+        const cPiece = roundMoney(st.volume.mul(rate));
+        opPieceCostMap.set(op.id, cPiece);
+        if (costPieceworkTotal !== null) {
+          costPieceworkTotal = costPieceworkTotal.plus(cPiece);
+        }
+      }
+    } else {
+      opPieceCostMap.set(op.id, new ExactDecimal(0));
+    }
+
+    // Materials purchase cost
+    if (op.supplyMode === 'customer_supplied' || op.supplyMode === 'works_only') {
+      opMaterialCostMap.set(op.id, new ExactDecimal(0));
+    } else if (op.internalMaterialPurchaseCost === null) {
+      opMaterialCostMap.set(op.id, null);
+      costMaterialTotal = null;
+      missingFields.push({
+        field: `operation.${op.id}.internalMaterialPurchaseCost`,
+        label: `Закупочная себестоимость материалов (${op.label})`,
+      });
+      diagnostics.push({
+        code: 'MISSING_MATERIAL_PURCHASE',
+        severity: 'warning',
+        field: `operation.${op.id}.internalMaterialPurchaseCost`,
+        message: `Операция «${op.label}»: не указана закупочная стоимость материалов подрядчика.`,
+      });
+    } else {
+      const cm = roundMoney(parseStrictDecimal(op.internalMaterialPurchaseCost)!);
+      opMaterialCostMap.set(op.id, cm);
+      if (costMaterialTotal !== null) {
+        costMaterialTotal = costMaterialTotal.plus(cm);
+      }
+    }
+  }
+
+  // Salaried labor calculation — unique pools without double-counting sequential/overlapping tasks (C03, C04!)
+  let costSalaryTotal: ExactDecimalValue | null = new ExactDecimal(0);
+  let costSalaryUnallocatedIdle: ExactDecimalValue | null = new ExactDecimal(0);
+
+  const salariedOpsByGroup = new Map<string, OpSimState[]>();
+  for (const st of simStates.values()) {
+    if (st.op.paymentMode !== 'salary') continue;
+    const key = st.op.resourcePoolId ? `pool:${st.op.resourcePoolId}` : `op:${st.op.id}`;
+    const arr = salariedOpsByGroup.get(key) ?? [];
+    arr.push(st);
+    salariedOpsByGroup.set(key, arr);
+  }
+
+  for (const [groupKey, states] of salariedOpsByGroup.entries()) {
+    const isPool = groupKey.startsWith('pool:');
+    const pool = isPool ? poolById.get(groupKey.slice(5)) ?? null : null;
+
+    const nonZeroStates = states.filter((s) => s.volume.gt(0));
+    if (nonZeroStates.length === 0) {
+      for (const s of states) opAllocatedSalaryMap.set(s.op.id, new ExactDecimal(0));
+      continue;
+    }
+
+    const salaryStr = pool?.monthlySalaryPerWorker ?? nonZeroStates[0].op.monthlySalaryPerWorker;
+    const monthlySalary = parseStrictDecimal(salaryStr);
+
+    if (monthlySalary === null) {
+      costSalaryTotal = null;
+      costSalaryUnallocatedIdle = null;
+      for (const s of nonZeroStates) {
+        opAllocatedSalaryMap.set(s.op.id, null);
+        missingFields.push({
+          field: `operation.${s.op.id}.monthlySalaryPerWorker`,
+          label: `Оклад работника (${pool ? pool.name : s.op.label})`,
+        });
+      }
+      diagnostics.push({
+        code: 'MISSING_SALARY',
+        severity: 'warning',
+        message: `Не указана полная месячная стоимость штатного работника для «${pool ? pool.name : nonZeroStates[0].op.label}».`,
+      });
+      continue;
+    }
+
+    // Determine retention calendar span [spanStart, spanFinish]
+    let spanStart: string | null = null;
+    let spanFinish: string | null = null;
+    let missingDates = false;
+    for (const s of nonZeroStates) {
+      if (!s.startDate || !s.finishDate) {
+        missingDates = true;
+      } else {
+        if (!spanStart || diffCalendarDays(spanStart, s.startDate) < 0) spanStart = s.startDate;
+        if (!spanFinish || diffCalendarDays(spanFinish, s.finishDate) > 0) spanFinish = s.finishDate;
+      }
+    }
+
+    if (missingDates || !spanStart || !spanFinish) {
+      costSalaryTotal = null;
+      costSalaryUnallocatedIdle = null;
+      for (const s of nonZeroStates) opAllocatedSalaryMap.set(s.op.id, null);
+      continue;
+    }
+
+    const maxCrews = pool
+      ? Math.max(1, poolMaxSimultaneousCrews.get(pool.id) ?? 1)
+      : Math.max(1, nonZeroStates[0].maxActiveCrews);
+    const crewSize = pool ? pool.crewSize : nonZeroStates[0].crewSize;
+    const headcount = maxCrews * crewSize;
+
+    const monthFraction = computeProRataMonthFraction(spanStart, spanFinish);
+    const groupSalary = roundMoney(monthlySalary.mul(headcount).mul(monthFraction));
+
+    if (costSalaryTotal !== null) {
+      costSalaryTotal = costSalaryTotal.plus(groupSalary);
+    }
+
+    // Allocate salary across operations proportionally to productive hours (C04 exact reconciliation)
+    let totalProdHours = new ExactDecimal(0);
+    for (const s of nonZeroStates) {
+      totalProdHours = totalProdHours.plus(s.productiveHoursDone);
+    }
+
+    let allocatedSum = new ExactDecimal(0);
+    if (totalProdHours.gt(0)) {
+      for (let i = 0; i < nonZeroStates.length; i += 1) {
+        const s = nonZeroStates[i];
+        const share =
+          i === nonZeroStates.length - 1
+            ? roundMoney(groupSalary.minus(allocatedSum))
+            : roundMoney(groupSalary.mul(s.productiveHoursDone).div(totalProdHours));
+        opAllocatedSalaryMap.set(s.op.id, share);
+        allocatedSum = allocatedSum.plus(share);
+      }
+      const residual = roundMoney(groupSalary.minus(allocatedSum));
+      if (costSalaryUnallocatedIdle !== null) {
+        costSalaryUnallocatedIdle = costSalaryUnallocatedIdle.plus(residual);
+      }
+    } else {
+      for (const s of nonZeroStates) opAllocatedSalaryMap.set(s.op.id, new ExactDecimal(0));
+      if (costSalaryUnallocatedIdle !== null) {
+        costSalaryUnallocatedIdle = costSalaryUnallocatedIdle.plus(groupSalary);
+      }
+    }
+
+    assumptions.push(
+      `Штатный ФОТ «${pool ? pool.name : nonZeroStates[0].op.label}»: ${headcount} чел. с ${spanStart} по ${spanFinish} (pro-rata по календарным дням месяцев, без двойного учёта последовательных операций) = ${formatMoneyString(groupSalary)} ₽.`,
+    );
+  }
+
+  // Overhead & Reserve
+  const costOverheadFixed = roundMoney(fixedOverhead!);
+  let costOverheadTime: ExactDecimalValue | null = null;
+  if (monthlyOverhead!.eq(0) || scenario.operations.length === 0) {
+    costOverheadTime = new ExactDecimal(0);
+  } else if (workStartDate && workFinishDate && !anyUnschedulableOp && !horizonExceeded) {
+    const projectMonthFraction = computeProRataMonthFraction(workStartDate, workFinishDate);
+    costOverheadTime = roundMoney(monthlyOverhead!.mul(projectMonthFraction));
+  } else {
+    costOverheadTime = null;
+    diagnostics.push({
+      code: 'TIME_OVERHEAD_REQUIRES_SCHEDULE',
+      severity: 'warning',
+      field: 'monthlyOverhead',
+      message: 'Временные накладные зависят от календарного срока всех операций и не рассчитаны полностью.',
+    });
+  }
+
+  const costOverheadTotal =
+    costOverheadTime !== null ? roundMoney(costOverheadFixed.plus(costOverheadTime)) : null;
+  const costOther = roundMoney(otherDirectCost!);
+
+  // Known cost subtotal (always visible even for incomplete calculations)
+  let knownCostSubtotal = costOverheadFixed.plus(costOther);
+  for (const val of opPieceCostMap.values()) {
+    if (val !== null) knownCostSubtotal = knownCostSubtotal.plus(val);
+  }
+  for (const val of opMaterialCostMap.values()) {
+    if (val !== null) knownCostSubtotal = knownCostSubtotal.plus(val);
+  }
+  if (costSalaryTotal !== null) {
+    knownCostSubtotal = knownCostSubtotal.plus(costSalaryTotal);
+  }
+  if (costOverheadTime !== null) {
+    knownCostSubtotal = knownCostSubtotal.plus(costOverheadTime);
+  }
+  knownCostSubtotal = roundMoney(knownCostSubtotal);
+
+  const revenueTotal = roundMoney(revenueWork.plus(revenueMaterial).plus(revenueCombined));
+
+  const allCostsKnown =
+    costPieceworkTotal !== null &&
+    costSalaryTotal !== null &&
+    costMaterialTotal !== null &&
+    costOverheadTotal !== null;
+
+  const costBaseBeforeReserve = allCostsKnown
+    ? roundMoney(
+        costPieceworkTotal!
+          .plus(costSalaryTotal!)
+          .plus(costMaterialTotal!)
+          .plus(costOverheadTotal!)
+          .plus(costOther),
+      )
+    : null;
+
+  const costReserve =
+    costBaseBeforeReserve !== null
+      ? roundMoney(costBaseBeforeReserve.mul(reservePct!).div(100))
+      : null;
+
+  const costTotal =
+    costBaseBeforeReserve !== null && costReserve !== null
+      ? roundMoney(costBaseBeforeReserve.plus(costReserve))
+      : null;
+
+  const directKnown =
+    costPieceworkTotal !== null && costSalaryTotal !== null && costMaterialTotal !== null;
+  const grossContributionBeforeOverhead = directKnown
+    ? roundMoney(
+        revenueTotal
+          .minus(costPieceworkTotal!)
+          .minus(costSalaryTotal!)
+          .minus(costMaterialTotal!),
+      )
+    : null;
+
+  const profit = costTotal !== null ? roundMoney(revenueTotal.minus(costTotal)) : null;
+
+  let marginPct: ExactDecimalValue | null = null;
+  if (profit !== null) {
+    if (revenueTotal.gt(0)) {
+      marginPct = profit.div(revenueTotal).mul(100);
+    } else {
+      diagnostics.push({
+        code: 'MARGIN_UNDEFINED_ZERO_REVENUE',
+        severity: 'warning',
+        message: 'Выручка равна 0 ₽ — маржа не определена (деление на ноль исключено).',
+      });
+    }
+  }
+
+  let markupPct: ExactDecimalValue | null = null;
+  if (profit !== null && costTotal !== null && costTotal.gt(0)) {
+    markupPct = profit.div(costTotal).mul(100);
+  }
+
+  let requiredContractPrice: ExactDecimalValue | null = null;
+  let priceDeltaToTarget: ExactDecimalValue | null = null;
+  if (costTotal !== null) {
+    const denom = new ExactDecimal(1).minus(targetMarginPct!.div(100));
+    requiredContractPrice = roundMoney(costTotal.div(denom));
+    priceDeltaToTarget = roundMoney(requiredContractPrice.minus(revenueTotal));
+  }
+
+  if (profit !== null && profit.lt(0)) {
+    diagnostics.push({
+      code: 'NEGATIVE_PROFIT',
+      severity: 'warning',
+      message: `Объект убыточен по текущему сценарию: прибыль ${formatMoneyString(profit)} ₽.`,
+    });
+  }
+
+  // 6. Build scheduledOperations & section/group rollups
+  const scheduledOperations: ScheduledOperationResult[] = [];
+  for (const op of scenario.operations) {
+    const st = simStates.get(op.id)!;
+    const pool = op.resourcePoolId ? poolById.get(op.resourcePoolId) : null;
+    const front = op.frontId ? frontById.get(op.frontId) : null;
+
+    const rw = roundMoney(parseStrictDecimal(op.contractWorkTotal) ?? new ExactDecimal(0));
+    const rm =
+      op.supplyMode === 'contractor_supplied'
+        ? roundMoney(parseStrictDecimal(op.contractMaterialTotal) ?? new ExactDecimal(0))
+        : new ExactDecimal(0);
+    const rc = roundMoney(parseStrictDecimal(op.contractCombinedTotal) ?? new ExactDecimal(0));
+    const opRevenue = roundMoney(rw.plus(rm).plus(rc));
+
+    const cPiece = opPieceCostMap.get(op.id) ?? null;
+    const cSal = opAllocatedSalaryMap.get(op.id) ?? null;
+    const cMat = opMaterialCostMap.get(op.id) ?? null;
+
+    const intervals = computeWorkIntervals(st.workDates);
+    const activeMonths = Array.from(new Set(st.workDates.map(getYearMonth))).sort();
+    const calDur =
+      st.startDate && st.finishDate ? inclusiveCalendarDays(st.startDate, st.finishDate) : null;
+
+    let idleDaysInsideSpan = 0;
+    if (st.startDate && st.finishDate) {
+      const workSet = new Set(st.workDates);
+      const span = inclusiveCalendarDays(st.startDate, st.finishDate);
+      for (let i = 0; i < span; i += 1) {
+        const d = addCalendarDays(st.startDate, i);
+        if (isWorkingDay(d, scenario.workWeekDays, holidaysSet) && !workSet.has(d)) {
+          idleDaysInsideSpan += 1;
+        }
+      }
+    }
+
+    const opMissing =
+      op.normPerShift === null || cPiece === null || cSal === null || cMat === null;
+    const opStatus: CalculationStatus = opMissing
+      ? 'preliminary'
+      : !st.done && st.volume.gt(0)
+        ? 'infeasible'
+        : 'complete';
+
+    scheduledOperations.push({
+      operationId: op.id,
+      code: op.code,
+      section: op.section,
+      groupLabel: op.groupLabel,
+      label: op.label,
+      trade: op.trade,
+      frontId: op.frontId,
+      frontName: front ? front.name : 'Общий фронт',
+      unit: op.unit,
+      volume: op.volume,
+      resourcePoolId: op.resourcePoolId,
+      resourcePoolName: pool ? pool.name : op.trade,
+      paymentMode: op.paymentMode,
+      assignedCrews: op.assignedCrews,
+      effectiveCrews: st.maxActiveCrews > 0 ? st.maxActiveCrews : Math.min(op.assignedCrews, st.frontCap),
+      crewSize: st.crewSize,
+      headcount: (st.maxActiveCrews > 0 ? st.maxActiveCrews : 0) * st.crewSize,
+      effectiveOutputPerShift:
+        st.effectiveOutputPerShift !== null
+          ? formatTrimmedDecimal(st.effectiveOutputPerShift, 4)
+          : null,
+      personHoursPerUnit:
+        st.personHoursPerUnit !== null ? formatTrimmedDecimal(st.personHoursPerUnit, 4) : null,
+      totalProductivePersonHours:
+        st.totalProductivePersonHours !== null
+          ? formatTrimmedDecimal(st.totalProductivePersonHours, 2)
+          : null,
+      workShifts: st.canSchedule ? st.workDates.length : null,
+      startDate: st.startDate,
+      finishDate: st.finishDate,
+      calendarDurationDays: calDur,
+      workIntervals: intervals,
+      activeMonths,
+      workDates: st.workDates,
+      idleDaysInsideSpan,
+      frontLimited: st.frontLimited,
+      poolLimited: st.poolLimited,
+      delayedByMilestone: st.delayedByMilestone,
+      delayedByPredecessor: st.delayedByPredecessor,
+      contractRevenue: formatMoneyString(opRevenue),
+      costPiecework: cPiece !== null ? formatMoneyString(cPiece) : null,
+      allocatedSalaryCost: cSal !== null ? formatMoneyString(cSal) : null,
+      costMaterial: cMat !== null ? formatMoneyString(cMat) : null,
+      normSource: op.normSource,
+      status: opStatus,
+      notes: op.notes,
+    });
+  }
+
+  const sectionRollups = buildRollups(scheduledOperations, 'section');
+  const groupRollups = buildRollups(scheduledOperations, 'group');
+
+  // Build section economics summary
+  const bySectionMap = new Map<string, SectionEconomicsSummary>();
+  for (const op of scenario.operations) {
+    const existing = bySectionMap.get(op.section);
+    const rw = roundMoney(parseStrictDecimal(op.contractWorkTotal) ?? new ExactDecimal(0));
+    const rm =
+      op.supplyMode === 'contractor_supplied'
+        ? roundMoney(parseStrictDecimal(op.contractMaterialTotal) ?? new ExactDecimal(0))
+        : new ExactDecimal(0);
+    const rc = roundMoney(parseStrictDecimal(op.contractCombinedTotal) ?? new ExactDecimal(0));
+    const cP = opPieceCostMap.get(op.id) ?? null;
+    const cS = opAllocatedSalaryMap.get(op.id) ?? null;
+    const cM = opMaterialCostMap.get(op.id) ?? null;
+
+    if (!existing) {
+      const direct =
+        cP !== null && cS !== null && cM !== null ? formatMoneyString(cP.plus(cS).plus(cM)) : null;
+      bySectionMap.set(op.section, {
+        section: op.section,
+        revenueWork: formatMoneyString(rw),
+        revenueMaterial: formatMoneyString(rm),
+        revenueCombined: formatMoneyString(rc),
+        revenueTotal: formatMoneyString(rw.plus(rm).plus(rc)),
+        costPiecework: cP !== null ? formatMoneyString(cP) : null,
+        allocatedSalaryCost: cS !== null ? formatMoneyString(cS) : null,
+        costMaterial: cM !== null ? formatMoneyString(cM) : null,
+        directCostTotal: direct,
+      });
+    } else {
+      const nextRW = parseStrictDecimal(existing.revenueWork)!.plus(rw);
+      const nextRM = parseStrictDecimal(existing.revenueMaterial)!.plus(rm);
+      const nextRC = parseStrictDecimal(existing.revenueCombined)!.plus(rc);
+      const nextCP =
+        existing.costPiecework !== null && cP !== null
+          ? parseStrictDecimal(existing.costPiecework)!.plus(cP)
+          : null;
+      const nextCS =
+        existing.allocatedSalaryCost !== null && cS !== null
+          ? parseStrictDecimal(existing.allocatedSalaryCost)!.plus(cS)
+          : null;
+      const nextCM =
+        existing.costMaterial !== null && cM !== null
+          ? parseStrictDecimal(existing.costMaterial)!.plus(cM)
+          : null;
+      const nextDirect =
+        nextCP !== null && nextCS !== null && nextCM !== null
+          ? formatMoneyString(nextCP.plus(nextCS).plus(nextCM))
+          : null;
+
+      bySectionMap.set(op.section, {
+        section: op.section,
+        revenueWork: formatMoneyString(nextRW),
+        revenueMaterial: formatMoneyString(nextRM),
+        revenueCombined: formatMoneyString(nextRC),
+        revenueTotal: formatMoneyString(nextRW.plus(nextRM).plus(nextRC)),
+        costPiecework: nextCP !== null ? formatMoneyString(nextCP) : null,
+        allocatedSalaryCost: nextCS !== null ? formatMoneyString(nextCS) : null,
+        costMaterial: nextCM !== null ? formatMoneyString(nextCM) : null,
+        directCostTotal: nextDirect,
+      });
+    }
+  }
+
+  // Allocation conservation audit
+  const allocationAudit = auditAllocations(scenario.operations, options?.estimateVersion);
+  if (allocationAudit.unbalancedCount > 0) {
+    diagnostics.push({
+      code: 'ALLOCATION_IMBALANCE',
+      severity: 'warning',
+      message: `Обнаружено расхождение распределения объёмов/сумм сметы по ${allocationAudit.unbalancedCount} строкам.`,
+    });
+  }
+
+  // Determine overall status (never green when missing data, preliminary AI norms without confirmation, or missed deadline)
+  const hasUnconfirmedNorms = scenario.operations.some(
+    (o) => o.normSource === 'ai_suggested' || o.normSource === 'missing',
+  );
+  const hasMissing =
+    missingFields.length > 0 || costTotal === null || anyUnschedulableOp || hasUnconfirmedNorms;
+
+  let status: CalculationStatus;
+  if (horizonExceeded) {
+    status = 'infeasible';
+  } else if (hasMissing) {
+    status = 'preliminary';
+  } else if (meetsDeadline === false) {
+    status = 'infeasible';
+  } else {
+    status = 'complete';
+  }
+
+  return {
+    id: `snap_${crypto.randomUUID().slice(0, 10)}`,
+    scenarioId: scenario.id,
+    projectId: scenario.projectId,
+    estimateVersionId: scenario.estimateVersionId,
+    engineVersion: MVP_ENGINE_VERSION,
+    inputHash,
+    calculatedAt,
+    requestSeq,
+    status,
+    statusLabel: STATUS_LABELS[status],
+    isComplete: status === 'complete',
+    missingFields,
+    diagnostics,
+    assumptions,
+    schedule: {
+      plannedStartDate: scenario.plannedStartDate,
+      workStartDate,
+      workFinishDate,
+      contractualFinishDate: scenario.contractualFinishDate,
+      calendarDurationDays,
+      totalWorkShifts,
+      calendarDelayDays,
+      meetsDeadline,
+      peakHeadcount,
+      peakHeadcountDate,
+      totalAvailableHeadcount,
+      maxDeficitHeadcount,
+      totalProductivePersonHours: formatTrimmedDecimal(totalProductivePersonHours, 2),
+      scheduledOperations,
+      sectionRollups,
+      groupRollups,
+      milestones: scenario.milestones,
+      dailyLoad,
+      dailyLoadTruncated,
+      monthsAxis,
+    },
+    economics: {
+      currency: 'RUB',
+      taxBasis: scenario.taxBasis,
+      revenueWork: formatMoneyString(revenueWork),
+      revenueMaterial: formatMoneyString(revenueMaterial),
+      revenueCombined: formatMoneyString(revenueCombined),
+      revenueTotal: formatMoneyString(revenueTotal),
+      informationalCustomerMaterial: formatMoneyString(informationalCustomerMaterial),
+      costPiecework: costPieceworkTotal !== null ? formatMoneyString(costPieceworkTotal) : null,
+      costSalary: costSalaryTotal !== null ? formatMoneyString(costSalaryTotal) : null,
+      costSalaryUnallocatedIdle:
+        costSalaryUnallocatedIdle !== null ? formatMoneyString(costSalaryUnallocatedIdle) : null,
+      costMaterial: costMaterialTotal !== null ? formatMoneyString(costMaterialTotal) : null,
+      costOverheadFixed: formatMoneyString(costOverheadFixed),
+      costOverheadTime: costOverheadTime !== null ? formatMoneyString(costOverheadTime) : null,
+      costOverheadTotal: costOverheadTotal !== null ? formatMoneyString(costOverheadTotal) : null,
+      costOther: formatMoneyString(costOther),
+      costBaseBeforeReserve:
+        costBaseBeforeReserve !== null ? formatMoneyString(costBaseBeforeReserve) : null,
+      costReserve: costReserve !== null ? formatMoneyString(costReserve) : null,
+      costTotal: costTotal !== null ? formatMoneyString(costTotal) : null,
+      knownCostSubtotal: formatMoneyString(knownCostSubtotal),
+      grossContributionBeforeOverhead:
+        grossContributionBeforeOverhead !== null
+          ? formatMoneyString(grossContributionBeforeOverhead)
+          : null,
+      profit: profit !== null ? formatMoneyString(profit) : null,
+      marginPct: marginPct !== null ? formatFixedString(marginPct, 2) : null,
+      markupPct: markupPct !== null ? formatFixedString(markupPct, 2) : null,
+      requiredContractPrice:
+        requiredContractPrice !== null ? formatMoneyString(requiredContractPrice) : null,
+      priceDeltaToTarget:
+        priceDeltaToTarget !== null ? formatMoneyString(priceDeltaToTarget) : null,
+      bySection: Array.from(bySectionMap.values()),
+      roundingRule: MVP_ROUNDING_RULE,
+    },
+    allocationAudit,
+  };
+}
