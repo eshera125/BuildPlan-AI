@@ -23,6 +23,7 @@ import { computeEstimateReconciliation } from '../calculation/scenarioSolver.js'
 import { SqliteMvpStorage } from '../storage/sqliteStorage.js';
 import {
   type BackupEnvelope,
+  type EmbeddedBackupFile,
   type MvpStorageAdapter,
   StoragePersistenceError,
 } from '../storage/storageAdapter.js';
@@ -1121,15 +1122,98 @@ export class MvpDataStore {
     }
   }
 
-  exportBackup(): BackupEnvelope {
-    return this.adapter.exportBackup(this.db);
+  exportBackup(options?: { scope?: 'full' | 'database_only' }): BackupEnvelope {
+    const scope = options?.scope ?? 'full';
+    if (scope === 'database_only') {
+      return this.adapter.exportBackup(this.db, { scope: 'database_only' });
+    }
+
+    const embeddedFiles: EmbeddedBackupFile[] = [];
+    for (const sf of this.db.sourceFiles) {
+      const buf = this.readSourceFileBuffer(sf.id);
+      if (!buf) continue;
+      const actualSha = crypto.createHash('sha256').update(buf).digest('hex');
+      embeddedFiles.push({
+        sourceFileId: sf.id,
+        storedRelativePath: sf.storedRelativePath,
+        originalName: sf.originalName,
+        sha256: actualSha,
+        contentBase64: buf.toString('base64'),
+      });
+    }
+
+    return this.adapter.exportBackup(this.db, {
+      scope: 'full',
+      embeddedFiles,
+    });
   }
 
   importBackup(envelope: BackupEnvelope): PersistedMvpDatabase {
+    return this.importBackupWithStats(envelope).db;
+  }
+
+  importBackupWithStats(envelope: BackupEnvelope): {
+    db: PersistedMvpDatabase;
+    restoredFilesCount: number;
+    scope: 'full' | 'database_only';
+  } {
+    // Validate all embedded file paths stay strictly inside uploadsDir BEFORE modifying SQLite!
+    const preparedFiles: Array<{
+      sourceFileId: string;
+      resolvedPath: string;
+      buffer: Buffer;
+    }> = [];
+
+    if (Array.isArray(envelope?.embeddedFiles)) {
+      for (const ef of envelope.embeddedFiles) {
+        const cleanRel = path.basename(ef.storedRelativePath || '');
+        if (!cleanRel || cleanRel !== ef.storedRelativePath) {
+          throw new StoragePersistenceError(
+            'STORAGE_WRITE_ERROR',
+            `Недопустимый относительный путь файла в резервной копии: «${ef.storedRelativePath}».`,
+          );
+        }
+        const resolvedPath = path.resolve(this.uploadsDir, cleanRel);
+        if (!resolvedPath.startsWith(this.uploadsDir + path.sep)) {
+          throw new StoragePersistenceError(
+            'STORAGE_WRITE_ERROR',
+            'Путь восстановления файла сметы выходит за пределы каталога uploads.',
+          );
+        }
+        const buf = Buffer.from(ef.contentBase64, 'base64');
+        const actualSha = crypto.createHash('sha256').update(buf).digest('hex');
+        if (ef.sha256 && actualSha !== ef.sha256) {
+          throw new StoragePersistenceError(
+            'STORAGE_WRITE_ERROR',
+            `Контрольная сумма файла «${ef.originalName || ef.sourceFileId}» не совпадает — восстановление отменено.`,
+          );
+        }
+        preparedFiles.push({ sourceFileId: ef.sourceFileId, resolvedPath, buffer: buf });
+      }
+    }
+
     const restored = this.adapter.importBackup(envelope);
+
+    // Restore original uploaded estimate files on disk + in-memory cache
+    if (preparedFiles.length > 0) {
+      if (this.adapter.mode === 'sqlite') {
+        fs.mkdirSync(this.uploadsDir, { recursive: true });
+      }
+      for (const pf of preparedFiles) {
+        if (this.adapter.mode === 'sqlite') {
+          fs.writeFileSync(pf.resolvedPath, pf.buffer);
+        }
+        this.memoryFileBuffers.set(pf.sourceFileId, pf.buffer);
+      }
+    }
+
     this.db = restored;
     this.lastCommittedState = structuredClone(restored);
-    return this.db;
+    return {
+      db: this.db,
+      restoredFilesCount: preparedFiles.length,
+      scope: envelope.scope ?? (preparedFiles.length > 0 ? 'full' : 'database_only'),
+    };
   }
 
   close(): void {

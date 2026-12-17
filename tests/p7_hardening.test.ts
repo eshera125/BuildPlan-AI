@@ -577,7 +577,8 @@ describe('P7 Stage 3 — Transactional SQLite Storage, Migration, Backup/Restore
       // Export backup
       const backupRes = await request(app1).get('/api/v1/mvp/storage/backup');
       expect(backupRes.status).toBe(200);
-      expect(backupRes.body.format).toBe('buildplan-ai-backup-v1');
+      expect(backupRes.body.format).toBe('buildplan-ai-backup-v2');
+      expect(backupRes.body.scope).toBe('full');
       expect(backupRes.body.sha256).toHaveLength(64);
 
       // Reopen a brand-new app instance on the same directory -> must read from buildplan.sqlite!
@@ -921,6 +922,7 @@ describe('P7 Stage 4 — OpenRouter Batching, Structure Suggestion & Catalog Lea
               normPerShift: '45',
               crewSize: 4,
               pieceRate: '850',
+              confirmedByUser: true,
             },
           ],
           dependencies: [
@@ -930,6 +932,7 @@ describe('P7 Stage 4 — OpenRouter Batching, Structure Suggestion & Catalog Lea
               lagDays: 2,
               lagCalendar: 'work',
               rationale: 'После закрытия контура фасада.',
+              confirmedByUser: true,
             },
           ],
         });

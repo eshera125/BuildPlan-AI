@@ -430,11 +430,12 @@ function auditAllocations(
   let expectedContractSum = new ExactDecimal(0);
   let allocatedContractSum = new ExactDecimal(0);
 
-  // F4: Audit EVERY accountable line in estimateVersion (including completely skipped lines!)
+  // F4 / P7.1: Audit EVERY accountable line in estimateVersion (including skipped lines and unknown quantities/amounts!)
   for (const line of estimateVersion.lines) {
     if (!isAccountableRowType(line.rowType)) continue;
     const resolved = resolveEstimateLineContractMoney(line);
-    const expectedQty = parseStrictDecimal(line.quantity) ?? new ExactDecimal(0);
+    const parsedExpectedQty = parseStrictDecimal(line.quantity);
+    const expectedQty = parsedExpectedQty ?? new ExactDecimal(0);
     const expectedVal = resolved.totalRevenue;
     const isAllocated = allocatedLineIds.has(line.id);
     const allocQty = qtyByLine.get(line.id) ?? new ExactDecimal(0);
@@ -443,10 +444,12 @@ function auditAllocations(
     expectedContractSum = expectedContractSum.plus(expectedVal);
     allocatedContractSum = allocatedContractSum.plus(allocVal);
 
-    const qtyOk = expectedQty.minus(allocQty).abs().lte(new ExactDecimal('0.01'));
-    const valOk = expectedVal.minus(allocVal).abs().lte(new ExactDecimal('0.05'));
-    const isZeroDummy = expectedQty.eq(0) && expectedVal.eq(0) && resolved.customerSuppliedInfo.eq(0);
-    const isBalanced = isZeroDummy ? true : isAllocated && qtyOk && valOk;
+    const hasUnknownLineData = parsedExpectedQty === null || resolved.hasUnknownAmount;
+    const qtyOk = parsedExpectedQty !== null && expectedQty.minus(allocQty).abs().lte(new ExactDecimal('0.01'));
+    const valOk = !resolved.hasUnknownAmount && expectedVal.minus(allocVal).abs().lte(new ExactDecimal('0.05'));
+    const isZeroDummy =
+      !hasUnknownLineData && expectedQty.eq(0) && expectedVal.eq(0) && resolved.customerSuppliedInfo.eq(0);
+    const isBalanced = isZeroDummy ? true : !hasUnknownLineData && isAllocated && qtyOk && valOk;
 
     let itemStatus: AllocationAuditItem['status'] = 'balanced';
     if (!isBalanced) {
@@ -623,6 +626,37 @@ export function calculateMvpScenario(
     }
   }
 
+  if (scenario.overheadStartDate && !isValidIsoDate(scenario.overheadStartDate)) {
+    diagnostics.push({
+      code: 'INVALID_OVERHEAD_WINDOW',
+      severity: 'error',
+      field: 'overheadStartDate',
+      message: 'Дата начала начисления временных накладных должна быть в формате ГГГГ-ММ-ДД.',
+    });
+  }
+  if (scenario.overheadEndDate && !isValidIsoDate(scenario.overheadEndDate)) {
+    diagnostics.push({
+      code: 'INVALID_OVERHEAD_WINDOW',
+      severity: 'error',
+      field: 'overheadEndDate',
+      message: 'Дата окончания начисления временных накладных должна быть в формате ГГГГ-ММ-ДД.',
+    });
+  }
+  if (
+    scenario.overheadStartDate &&
+    scenario.overheadEndDate &&
+    isValidIsoDate(scenario.overheadStartDate) &&
+    isValidIsoDate(scenario.overheadEndDate) &&
+    diffCalendarDays(scenario.overheadStartDate, scenario.overheadEndDate) < 0
+  ) {
+    diagnostics.push({
+      code: 'INVALID_OVERHEAD_WINDOW',
+      severity: 'error',
+      field: 'overheadStartDate',
+      message: `Дата начала начисления накладных (${scenario.overheadStartDate}) позже даты окончания (${scenario.overheadEndDate}).`,
+    });
+  }
+
   // Validate pool and front date windows
   for (const pool of scenario.resourcePools) {
     if (
@@ -637,6 +671,20 @@ export function calculateMvpScenario(
         severity: 'error',
         field: `resourcePool.${pool.id}`,
         message: `Пул «${pool.name}»: дата начала доступности (${pool.availabilityStart}) позже даты окончания (${pool.availabilityEnd}).`,
+      });
+    }
+    if (
+      pool.retentionStart &&
+      pool.retentionEnd &&
+      isValidIsoDate(pool.retentionStart) &&
+      isValidIsoDate(pool.retentionEnd) &&
+      diffCalendarDays(pool.retentionStart, pool.retentionEnd) < 0
+    ) {
+      diagnostics.push({
+        code: 'INVALID_POOL_RETENTION_WINDOW',
+        severity: 'error',
+        field: `resourcePool.${pool.id}`,
+        message: `Пул «${pool.name}»: дата начала периода содержания (${pool.retentionStart}) позже даты окончания (${pool.retentionEnd}).`,
       });
     }
   }
@@ -1446,13 +1494,19 @@ export function calculateMvpScenario(
     }
 
     // Determine retention window [retentionStart, retentionEnd]
+    // P7.1: Supports explicit retentionStart/retentionEnd independent of operation dates AND pre-front mobilization idle!
     let retentionStart: string | null = spanStart;
     let retentionEnd: string | null = spanFinish;
 
     if (staffingType === 'permanent_staff') {
       const retentionMode = pool?.retentionMode ?? 'project_span';
       if (retentionMode === 'project_span' && workStartDate && workFinishDate) {
-        retentionStart = workStartDate;
+        // Permanent staff retained from project start (if earlier than first work day due to delayed front) through finish
+        const baseStart =
+          diffCalendarDays(scenario.plannedStartDate, workStartDate) > 0
+            ? scenario.plannedStartDate
+            : workStartDate;
+        retentionStart = baseStart;
         retentionEnd = workFinishDate;
         if (pool?.availabilityStart && diffCalendarDays(retentionStart, pool.availabilityStart) > 0) {
           retentionStart = pool.availabilityStart;
@@ -1460,6 +1514,18 @@ export function calculateMvpScenario(
         if (pool?.availabilityEnd && diffCalendarDays(pool.availabilityEnd, retentionEnd) > 0) {
           retentionEnd = pool.availabilityEnd;
         }
+      }
+    }
+
+    // Explicit pool retention/mobilization period applies to BOTH permanent_staff and temporary_staff
+    if (pool?.retentionStart && isValidIsoDate(pool.retentionStart)) {
+      if (!retentionStart || diffCalendarDays(pool.retentionStart, retentionStart) > 0) {
+        retentionStart = pool.retentionStart;
+      }
+    }
+    if (pool?.retentionEnd && isValidIsoDate(pool.retentionEnd)) {
+      if (!retentionEnd || diffCalendarDays(retentionEnd, pool.retentionEnd) > 0) {
+        retentionEnd = pool.retentionEnd;
       }
     }
 
@@ -1624,11 +1690,30 @@ export function calculateMvpScenario(
     );
   }
 
-  // Overhead & Reserve
+  // Overhead & Reserve (P7.1: supports independent overheadStartDate/overheadEndDate period)
   const costOverheadFixed = roundMoney(fixedOverhead!);
   let costOverheadTime: ExactDecimalValue | null = null;
-  if (monthlyOverhead!.eq(0) || scenario.operations.length === 0) {
+  const hasExplicitOverheadPeriod = Boolean(scenario.overheadStartDate || scenario.overheadEndDate);
+  if (monthlyOverhead!.eq(0) || (scenario.operations.length === 0 && !hasExplicitOverheadPeriod)) {
     costOverheadTime = new ExactDecimal(0);
+  } else if (hasExplicitOverheadPeriod) {
+    const ovStart = scenario.overheadStartDate ?? workStartDate ?? scenario.plannedStartDate;
+    const ovEnd = scenario.overheadEndDate ?? workFinishDate;
+    if (ovStart && ovEnd && diffCalendarDays(ovStart, ovEnd) >= 0 && !anyUnschedulableOp && !horizonExceeded) {
+      const overheadMonthFraction = computeProRataMonthFraction(ovStart, ovEnd);
+      costOverheadTime = roundMoney(monthlyOverhead!.mul(overheadMonthFraction));
+      assumptions.push(
+        `Временные накладные начислены за заданный период с ${ovStart} по ${ovEnd} = ${formatMoneyString(costOverheadTime)} ₽.`,
+      );
+    } else {
+      costOverheadTime = null;
+      diagnostics.push({
+        code: 'TIME_OVERHEAD_REQUIRES_SCHEDULE',
+        severity: 'warning',
+        field: 'monthlyOverhead',
+        message: 'Невозможно рассчитать временные накладные за заданный период (проверьте даты окончания графика/накладных).',
+      });
+    }
   } else if (workStartDate && workFinishDate && !anyUnschedulableOp && !horizonExceeded) {
     const projectMonthFraction = computeProRataMonthFraction(workStartDate, workFinishDate);
     costOverheadTime = roundMoney(monthlyOverhead!.mul(projectMonthFraction));
@@ -1929,7 +2014,74 @@ export function calculateMvpScenario(
     }
   }
 
-  // Determine overall status (never green when missing data, preliminary AI norms, unallocated lines, revenue mismatch, or missed deadline)
+  // P7.1: Check unknown operation volumes and unresolved source estimate errors (never allow status = 'complete'!)
+  let hasUnresolvedEstimateErrors = false;
+  for (const op of scenario.operations) {
+    if (op.volumeUnknown) {
+      hasUnresolvedEstimateErrors = true;
+      missingFields.push({
+        field: `operation.${op.id}.volume`,
+        label: `Объём операции (${op.label})`,
+      });
+      diagnostics.push({
+        code: 'ESTIMATE_UNKNOWN_VOLUME',
+        severity: 'warning',
+        field: `operation.${op.id}.volume`,
+        message: `Операция «${op.label}» связана со строкой сметы с неизвестным объёмом (пустое значение или формула без кеша Excel).`,
+      });
+    }
+  }
+
+  if (options?.estimateVersion) {
+    const ev = options.estimateVersion;
+    const missingCachedLines = ev.lines.filter((l) => isAccountableRowType(l.rowType) && l.missingCachedValue);
+    const mismatchLines = ev.lines.filter(
+      (l) =>
+        isAccountableRowType(l.rowType) &&
+        (Boolean(l.mismatchWarning) || Boolean(resolveEstimateLineContractMoney(l).combinedMismatchWarning)),
+    );
+    const unknownVolumeLines = ev.lines.filter(
+      (l) => isAccountableRowType(l.rowType) && parseStrictDecimal(l.quantity) === null,
+    );
+    const unknownAmountLines = ev.lines.filter(
+      (l) => isAccountableRowType(l.rowType) && resolveEstimateLineContractMoney(l).hasUnknownAmount,
+    );
+
+    if (missingCachedLines.length > 0 || ev.reconciliation.missingCachedCount > 0) {
+      hasUnresolvedEstimateErrors = true;
+      diagnostics.push({
+        code: 'ESTIMATE_MISSING_CACHED_VALUES',
+        severity: 'warning',
+        message: `В исходной смете есть формулы Excel без вычисленного кеш-значения (${Math.max(missingCachedLines.length, ev.reconciliation.missingCachedCount)} шт.) — расчёт не может быть подтверждённым.`,
+      });
+    }
+    if (mismatchLines.length > 0 || ev.reconciliation.mismatchCount > 0) {
+      hasUnresolvedEstimateErrors = true;
+      diagnostics.push({
+        code: 'ESTIMATE_SUM_MISMATCH',
+        severity: 'warning',
+        message: `В исходной смете остаются неразрешённые расхождения сумм (${Math.max(mismatchLines.length, ev.reconciliation.mismatchCount)} шт.) — расчёт не может быть подтверждённым.`,
+      });
+    }
+    if (unknownVolumeLines.length > 0) {
+      hasUnresolvedEstimateErrors = true;
+      diagnostics.push({
+        code: 'ESTIMATE_UNKNOWN_VOLUME',
+        severity: 'warning',
+        message: `В смете есть учитываемые позиции с неизвестным объёмом (${unknownVolumeLines.length} шт.) — неизвестные объёмы не преобразуются в подтверждённый 0.`,
+      });
+    }
+    if (unknownAmountLines.length > 0) {
+      hasUnresolvedEstimateErrors = true;
+      diagnostics.push({
+        code: 'ESTIMATE_UNKNOWN_AMOUNT',
+        severity: 'warning',
+        message: `В смете есть учитываемые позиции без договорной суммы (${unknownAmountLines.length} шт.) — неизвестные суммы не преобразуются в подтверждённый 0.`,
+      });
+    }
+  }
+
+  // Determine overall status (never green when missing data, preliminary AI norms, unallocated lines, revenue mismatch, unresolved estimate errors, or missed deadline)
   const hasUnconfirmedNorms = scenario.operations.some(
     (o) =>
       (parseStrictDecimal(o.volume)?.gt(0) ?? true) &&
@@ -1940,6 +2092,7 @@ export function calculateMvpScenario(
     costTotal === null ||
     anyUnschedulableOp ||
     hasUnconfirmedNorms ||
+    hasUnresolvedEstimateErrors ||
     allocationAudit.unbalancedCount > 0 ||
     !isRevenueReconciled;
 

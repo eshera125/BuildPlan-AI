@@ -15,7 +15,7 @@ import {
   parseStrictDecimal,
   roundMoney,
 } from './decimalUtils.js';
-import { resolveEstimateLineContractMoney } from './estimateFinance.js';
+import { normalizeUnitKey, resolveEstimateLineContractMoney } from './estimateFinance.js';
 
 export interface GeneratedOperationsBundle {
   fronts: WorkFront[];
@@ -106,22 +106,84 @@ export function generateOperationsFromEstimatePure(
   for (const [, groupLines] of groupedWork.entries()) {
     const first = groupLines[0];
     const front = ensureFront(first.front || first.section || 'Общий фронт');
+    const lineUnit = first.normalizedUnit || first.originalUnit || 'шт';
+    const lineUnitKey = normalizeUnitKey(lineUnit);
+
     const wt = first.workTypeCode
       ? catalog.workTypes.find((w) => w.code === first.workTypeCode) ?? null
       : null;
-    const norm = wt
-      ? catalog.norms.find((n) => n.workTypeId === wt.id) ?? null
+
+    // P7.1: Check strict unit compatibility & prefer confirmed norms/rates; NEVER apply mismatched-unit norm/rate!
+    const rawNorm = wt
+      ? catalog.norms.find(
+          (n) =>
+            n.workTypeId === wt.id &&
+            n.source === 'confirmed' &&
+            normalizeUnitKey(n.unit) === lineUnitKey,
+        ) ??
+        catalog.norms.find(
+          (n) => n.workTypeId === wt.id && normalizeUnitKey(n.unit) === lineUnitKey,
+        ) ??
+        null
       : null;
+
+    if (wt && !rawNorm) {
+      const anyNormForWt = catalog.norms.find((n) => n.workTypeId === wt.id);
+      if (anyNormForWt) {
+        warnings.push(
+          `Позиция «${first.description}» (${lineUnit}): норма справочника для «${wt.label}» задана в «${anyNormForWt.unit}» и не применена автоматически из-за несовпадения единиц измерения.`,
+        );
+      }
+    }
+
+    const norm = rawNorm;
+
     const rate = wt
-      ? catalog.rates.find((r) => r.targetId === wt.id && r.rateType === 'piece_per_unit') ?? null
+      ? catalog.rates.find(
+          (r) =>
+            r.targetId === wt.id &&
+            r.rateType === 'piece_per_unit' &&
+            r.source === 'confirmed' &&
+            normalizeUnitKey(r.unit) === lineUnitKey,
+        ) ??
+        catalog.rates.find(
+          (r) =>
+            r.targetId === wt.id &&
+            r.rateType === 'piece_per_unit' &&
+            normalizeUnitKey(r.unit) === lineUnitKey,
+        ) ??
+        null
       : null;
+
+    if (wt && !rate) {
+      const anyRateForWt = catalog.rates.find(
+        (r) => r.targetId === wt.id && r.rateType === 'piece_per_unit',
+      );
+      if (anyRateForWt) {
+        warnings.push(
+          `Позиция «${first.description}» (${lineUnit}): расценка справочника для «${wt.label}» задана за «${anyRateForWt.unit}» и не применена автоматически.`,
+        );
+      }
+    }
+
+    // P7.1: NEVER silently fall back to pools[0] when no pool matches trade or workType!
+    const normalizedWtTrade = wt?.trade.trim().toLowerCase() ?? '';
     const pool = wt
       ? pools.find(
-          (p) => p.applicableWorkTypeIds.includes(wt.id) || p.trade === wt.trade,
-        ) ?? pools[0] ?? null
-      : pools[0] ?? null;
+          (p) =>
+            p.applicableWorkTypeIds.includes(wt.id) ||
+            (normalizedWtTrade.length > 0 && p.trade.trim().toLowerCase() === normalizedWtTrade),
+        ) ?? null
+      : null;
+
+    if (!pool) {
+      warnings.push(
+        `Позиция «${first.description}»: в справочнике ресурсов не найден подходящий пул/специальность (${wt?.trade ?? 'не определена'}) — назначьте бригаду вручную.`,
+      );
+    }
 
     let totalVolume = new ExactDecimal(0);
+    let hasUnknownVolume = false;
     let totalWork = new ExactDecimal(0);
     let totalMat = new ExactDecimal(0);
     let totalComb = new ExactDecimal(0);
@@ -134,7 +196,14 @@ export function generateOperationsFromEstimatePure(
     const allocations: LineAllocation[] = [];
 
     for (const line of groupLines) {
-      const qtyDec = parseStrictDecimal(line.quantity) ?? new ExactDecimal(0);
+      const parsedQty = parseStrictDecimal(line.quantity);
+      if (parsedQty === null || line.missingCachedValue) {
+        hasUnknownVolume = true;
+        warnings.push(
+          `Строка ${line.sourceRow} (${line.description}): объём неизвестен или не вычислен в Excel — не преобразован в подтверждённый 0.`,
+        );
+      }
+      const qtyDec = parsedQty ?? new ExactDecimal(0);
       const resolved = resolveEstimateLineContractMoney(line);
 
       totalVolume = totalVolume.plus(qtyDec);
@@ -183,6 +252,28 @@ export function generateOperationsFromEstimatePure(
               ? 'works_only'
               : first.supplyMode;
 
+    // Only use pool.defaultPieceRate when a compatible pool matched AND the unit matches the workType's base unit!
+    const poolDefaultRateCompatible =
+      pool !== null &&
+      pool.paymentMode !== 'salary' &&
+      pool.defaultPieceRate !== null &&
+      wt !== null &&
+      normalizeUnitKey(wt.baseUnit) === lineUnitKey;
+
+    const effectivePieceRate =
+      pool?.paymentMode === 'salary'
+        ? null
+        : rate?.amount ?? (poolDefaultRateCompatible ? pool.defaultPieceRate : null);
+
+    const effectivePieceRateSource =
+      pool?.paymentMode === 'salary'
+        ? 'confirmed'
+        : rate
+          ? rate.source
+          : poolDefaultRateCompatible
+            ? 'confirmed'
+            : 'missing';
+
     const opId = makeDeterministicId('op', opIndex, idPrefix);
     const op: ScenarioOperation = {
       id: opId,
@@ -191,10 +282,11 @@ export function generateOperationsFromEstimatePure(
       groupLabel: first.groupLabel || wt?.label || first.description.slice(0, 60),
       label: wt ? `${wt.label} (${front.name})` : `${first.description.slice(0, 60)} (${front.name})`,
       workTypeId: wt?.id ?? null,
-      trade: wt?.trade ?? pool?.trade ?? 'Монтажники',
+      trade: wt?.trade ?? pool?.trade ?? 'Не определена',
       frontId: front.id,
-      unit: first.normalizedUnit || first.originalUnit || 'шт',
+      unit: lineUnit,
       volume: totalVolume.toDecimalPlaces(3).toString(),
+      volumeUnknown: hasUnknownVolume ? true : undefined,
       allocations,
       normPerShift: norm?.quantityPerShift ?? null,
       normSource: norm ? norm.source : 'missing',
@@ -205,16 +297,8 @@ export function generateOperationsFromEstimatePure(
       resourcePoolId: pool?.id ?? null,
       assignedCrews: 1,
       paymentMode: pool?.paymentMode ?? 'piecework',
-      internalPieceRate:
-        pool?.paymentMode === 'salary'
-          ? null
-          : rate?.amount ?? pool?.defaultPieceRate ?? null,
-      pieceRateSource:
-        pool?.paymentMode === 'salary'
-          ? 'confirmed'
-          : rate || pool?.defaultPieceRate
-            ? 'confirmed'
-            : 'missing',
+      internalPieceRate: effectivePieceRate,
+      pieceRateSource: effectivePieceRateSource,
       monthlySalaryPerWorker:
         pool?.paymentMode === 'salary' ? pool.monthlySalaryPerWorker : null,
       supplyMode,
@@ -227,7 +311,13 @@ export function generateOperationsFromEstimatePure(
       internalMaterialPurchaseCost: hasContractorMaterialNeed ? null : '0.00',
       materialCostSource: hasContractorMaterialNeed ? 'missing' : 'confirmed',
       milestoneIds: [],
-      notes: wt ? `Сформировано из сметы (${groupLines.length} поз.)` : 'Требуется проверка нормы и расценки',
+      notes: hasUnknownVolume
+        ? 'Объём позиции неизвестен (пустое значение или формула без кеша Excel) — требуется ввод'
+        : !pool
+          ? 'Не найден подходящий пул ресурсов в справочнике — назначьте бригаду вручную'
+          : wt
+            ? `Сформировано из сметы (${groupLines.length} поз.)`
+            : 'Требуется проверка нормы и расценки',
     };
 
     operations.push(op);

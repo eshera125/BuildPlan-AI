@@ -194,7 +194,11 @@ export async function createAdjustedPriceVersion(
 
 export async function classifyEstimateVersion(
   versionId: string,
-  options: { useOpenRouter: boolean; lineIds?: string[] },
+  options: {
+    useOpenRouter?: boolean;
+    mode?: 'local' | 'openrouter' | 'hybrid';
+    lineIds?: string[];
+  },
 ): Promise<AiClassificationResponse> {
   const res = await fetch(
     `/api/v1/mvp/estimate-versions/${encodeURIComponent(versionId)}/classify`,
@@ -227,6 +231,7 @@ export async function learnCatalogMappings(payload: {
     normPerShift?: string | null;
     crewSize?: number | null;
     pieceRate?: string | null;
+    confirmedByUser: boolean;
   }>;
   dependencies?: Array<{
     predecessorWorkTypeCode: string;
@@ -234,6 +239,7 @@ export async function learnCatalogMappings(payload: {
     lagDays: number;
     lagCalendar: 'work' | 'calendar';
     rationale: string;
+    confirmedByUser: boolean;
   }>;
 }): Promise<{
   catalog: CatalogState;
@@ -371,8 +377,10 @@ export async function saveOpenRouterSettings(payload: {
   return parseJson(res);
 }
 
-export async function downloadStorageBackup(): Promise<{ blob: Blob; fileName: string }> {
-  const res = await fetch('/api/v1/mvp/storage/backup');
+export async function downloadStorageBackup(
+  scope: 'full' | 'database_only' = 'full',
+): Promise<{ blob: Blob; fileName: string }> {
+  const res = await fetch(`/api/v1/mvp/storage/backup?scope=${encodeURIComponent(scope)}`);
   if (!res.ok) {
     await parseJson(res);
   }
@@ -385,10 +393,12 @@ export async function downloadStorageBackup(): Promise<{ blob: Blob; fileName: s
 
 export async function restoreStorageBackup(envelope: unknown): Promise<{
   status: string;
+  scope?: string;
   projectsCount: number;
   scenariosCount: number;
   estimateVersionsCount: number;
   baselinesCount: number;
+  restoredFilesCount?: number;
 }> {
   const res = await fetch('/api/v1/mvp/storage/restore', {
     method: 'POST',

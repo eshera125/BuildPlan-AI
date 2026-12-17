@@ -15,11 +15,15 @@ import type {
   ScenarioRecord,
 } from '../../shared/mvpContracts.js';
 import {
+  classifyLinesHybrid,
   classifyLinesWithOpenRouter,
   getPublicOpenRouterSettings,
   matchLinesLocallyWithCatalog,
   suggestEstimateStructureWithOpenRouter,
+  validateOpenRouterBaseUrl,
 } from '../ai/openRouterAdapter.js';
+import { parseStrictDecimal } from '../calculation/decimalUtils.js';
+import { normalizeUnitKey } from '../calculation/estimateFinance.js';
 import { calculateMvpScenario, MVP_ENGINE_VERSION } from '../calculation/mvpEngine.js';
 import {
   computeEstimateReconciliation,
@@ -101,7 +105,7 @@ const priceAdjustmentSchema = z.object({
   lineIds: z.array(z.string().min(1)).min(1),
   mode: z.enum(['target_delta', 'percent']),
   value: z.string().min(1),
-  targetField: z.enum(['work', 'material', 'combined']),
+  targetField: z.enum(['work', 'material', 'combined', 'work_and_material']),
 });
 
 const scenarioExploreSchema = z.object({
@@ -655,7 +659,7 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
     }
   });
 
-  // P1/P2: AI or Local Catalog Classification on EstimateVersion lines
+  // P1/P2/P7.1: Local, OpenRouter, or Hybrid Catalog+AI Classification on EstimateVersion lines
   router.post('/estimate-versions/:versionId/classify', async (req, res) => {
     const db = store.getState();
     const version = db.estimateVersions.find((v) => v.id === req.params.versionId);
@@ -663,15 +667,25 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
       res.status(404).json({ code: 'VERSION_NOT_FOUND', message: 'Версия сметы не найдена.' });
       return;
     }
-    const body = req.body as { useOpenRouter?: boolean; lineIds?: string[] };
+    const body = req.body as {
+      useOpenRouter?: boolean;
+      mode?: 'local' | 'openrouter' | 'hybrid';
+      lineIds?: string[];
+    };
     const targetLines = Array.isArray(body.lineIds) && body.lineIds.length > 0
       ? version.lines.filter((l) => body.lineIds!.includes(l.id))
       : version.lines.filter((l) => l.rowType === 'work' || l.rowType === 'material' || l.rowType === 'combined');
 
+    const effectiveMode: 'local' | 'openrouter' | 'hybrid' =
+      body.mode ?? (body.useOpenRouter ? 'openrouter' : 'local');
+
     try {
-      const result = body.useOpenRouter
-        ? await classifyLinesWithOpenRouter(targetLines, db.catalog, db.openRouter)
-        : matchLinesLocallyWithCatalog(targetLines, db.catalog);
+      const result =
+        effectiveMode === 'hybrid'
+          ? await classifyLinesHybrid(targetLines, db.catalog, db.openRouter)
+          : effectiveMode === 'openrouter'
+            ? await classifyLinesWithOpenRouter(targetLines, db.catalog, db.openRouter)
+            : matchLinesLocallyWithCatalog(targetLines, db.catalog);
       res.json(result);
     } catch (err) {
       res.status(422).json({
@@ -698,20 +712,21 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
     res.json(db.catalog);
   });
 
-  // P7: Save user-confirmed estimate mappings, norms, rates, and dependencies back into Catalog
+  // P7/P7.1: Save ONLY explicitly user-confirmed estimate mappings, norms, rates, and dependencies back into Catalog
   router.post('/catalog/learn-mappings', (req, res) => {
     const db = store.getState();
     const body = req.body as {
       mappings?: Array<{
         description: string;
-        section: string;
-        unit: string;
+        section?: string;
+        unit?: string;
         workTypeCode?: string | null;
         newWorkTypeLabel?: string | null;
         trade?: string;
         normPerShift?: string | null;
         crewSize?: number | null;
         pieceRate?: string | null;
+        confirmedByUser?: boolean;
       }>;
       dependencies?: Array<{
         predecessorWorkTypeCode: string;
@@ -719,8 +734,25 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
         lagDays: number;
         lagCalendar: 'work' | 'calendar';
         rationale: string;
+        confirmedByUser?: boolean;
       }>;
     };
+
+    const rawMappings = Array.isArray(body.mappings) ? body.mappings : [];
+    const rawDeps = Array.isArray(body.dependencies) ? body.dependencies : [];
+
+    // P7.1: NEVER save unconfirmed AI proposals as confirmed catalog entries!
+    const hasUnconfirmed =
+      rawMappings.some((m) => m.confirmedByUser !== true) ||
+      rawDeps.some((d) => d.confirmedByUser !== true);
+    if (hasUnconfirmed || (rawMappings.length === 0 && rawDeps.length === 0)) {
+      res.status(422).json({
+        code: 'UNCONFIRMED_CATALOG_PROPOSAL',
+        message:
+          'В справочник можно сохранять только явно подтверждённые пользователем позиции (confirmedByUser: true). Неподтверждённые предложения ИИ не записываются как подтверждённые.',
+      });
+      return;
+    }
 
     const today = new Date().toISOString().slice(0, 10);
     let addedWorkTypes = 0;
@@ -729,9 +761,12 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
     let addedRates = 0;
     let addedDeps = 0;
 
-    for (const item of body.mappings ?? []) {
+    for (const item of rawMappings) {
       const cleanDesc = (item.description ?? '').trim();
       if (!cleanDesc) continue;
+
+      const itemUnit = item.unit?.trim() || 'шт';
+      const itemUnitKey = normalizeUnitKey(itemUnit);
 
       let wt = item.workTypeCode
         ? db.catalog.workTypes.find((w) => w.code === item.workTypeCode) ?? null
@@ -744,7 +779,7 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
           code: codeSlug,
           section: item.section?.trim() || 'Прочее',
           label: item.newWorkTypeLabel.trim().slice(0, 140),
-          baseUnit: item.unit?.trim() || 'шт',
+          baseUnit: itemUnit,
           aliases: [cleanDesc.toLowerCase().slice(0, 80)],
           trade: item.trade?.trim() || 'Монтажники',
           description: `Подтверждено пользователем из сметы (${today})`,
@@ -760,8 +795,12 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
         }
       }
 
-      if (wt && item.normPerShift && Number(item.normPerShift) > 0) {
-        const existingNorm = db.catalog.norms.find((n) => n.workTypeId === wt!.id);
+      const normDec = parseStrictDecimal(item.normPerShift ?? null);
+      if (wt && normDec !== null && normDec.gt(0)) {
+        const targetUnit = itemUnitKey === normalizeUnitKey(wt.baseUnit) ? wt.baseUnit : itemUnit;
+        const existingNorm = db.catalog.norms.find(
+          (n) => n.workTypeId === wt!.id && normalizeUnitKey(n.unit) === normalizeUnitKey(targetUnit),
+        );
         if (!existingNorm) {
           db.catalog.norms.push({
             id: `norm_${crypto.randomUUID().slice(0, 8)}`,
@@ -770,22 +809,27 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
             method: 'Стандартный',
             crewSize: Math.max(1, Math.min(50, item.crewSize ?? 4)),
             normMode: 'per_shift',
-            quantityPerShift: item.normPerShift,
+            quantityPerShift: normDec.toString(),
             personHoursPerUnit: null,
             shiftHours: '8',
-            unit: wt.baseUnit,
+            unit: targetUnit,
             source: 'confirmed',
             effectiveFrom: today,
             effectiveTo: null,
-            notes: 'Сохранено из подтверждённого сопоставления сметы',
+            notes: 'Сохранено после ручного подтверждения пользователем',
           });
           addedNorms += 1;
         }
       }
 
-      if (wt && item.pieceRate && Number(item.pieceRate) >= 0) {
+      const rateDec = parseStrictDecimal(item.pieceRate ?? null);
+      if (wt && rateDec !== null && rateDec.gte(0)) {
+        const targetUnit = itemUnitKey === normalizeUnitKey(wt.baseUnit) ? wt.baseUnit : itemUnit;
         const existingRate = db.catalog.rates.find(
-          (r) => r.targetId === wt!.id && r.rateType === 'piece_per_unit',
+          (r) =>
+            r.targetId === wt!.id &&
+            r.rateType === 'piece_per_unit' &&
+            normalizeUnitKey(r.unit) === normalizeUnitKey(targetUnit),
         );
         if (!existingRate) {
           db.catalog.rates.push({
@@ -794,20 +838,20 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
             targetId: wt.id,
             label: `Сдельная ставка — ${wt.label}`,
             rateType: 'piece_per_unit',
-            amount: item.pieceRate,
-            unit: wt.baseUnit,
+            amount: rateDec.toString(),
+            unit: targetUnit,
             includedCharges: 'Прямая сдельная оплата',
             effectiveFrom: today,
             effectiveTo: null,
             source: 'confirmed',
-            notes: 'Сохранено из подтверждённого сопоставления сметы',
+            notes: 'Сохранено после ручного подтверждения пользователем',
           });
           addedRates += 1;
         }
       }
     }
 
-    for (const dep of body.dependencies ?? []) {
+    for (const dep of rawDeps) {
       const exists = db.catalog.dependencyTemplates.some(
         (d) =>
           d.predecessorWorkTypeCode === dep.predecessorWorkTypeCode &&
@@ -999,6 +1043,10 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
       vatRatePct: body.vatRatePct !== undefined ? body.vatRatePct : existing.vatRatePct,
       fixedOverhead: body.fixedOverhead ?? existing.fixedOverhead,
       monthlyOverhead: body.monthlyOverhead ?? existing.monthlyOverhead,
+      overheadStartDate:
+        body.overheadStartDate !== undefined ? body.overheadStartDate : existing.overheadStartDate,
+      overheadEndDate:
+        body.overheadEndDate !== undefined ? body.overheadEndDate : existing.overheadEndDate,
       otherDirectCost: body.otherDirectCost ?? existing.otherDirectCost,
       reservePct: body.reservePct ?? existing.reservePct,
       targetMarginPct: body.targetMarginPct ?? existing.targetMarginPct,
@@ -1153,7 +1201,7 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
     res.status(204).send();
   });
 
-  // P4: Scenario Variant Explorer
+  // P4 / P7.1: Scenario Variant Explorer (always passes linked EstimateVersion!)
   router.post('/scenarios/:scenarioId/explore', (req, res) => {
     const db = store.getState();
     const scenario = db.scenarios.find((s) => s.id === req.params.scenarioId);
@@ -1166,7 +1214,12 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
       res.status(422).json(formatZod(parsed.error));
       return;
     }
-    const result = exploreScenarioVariants(scenario, parsed.data);
+    const ev = scenario.estimateVersionId
+      ? db.estimateVersions.find(
+          (e) => e.id === scenario.estimateVersionId && e.projectId === scenario.projectId,
+        ) ?? null
+      : null;
+    const result = exploreScenarioVariants(scenario, parsed.data, { estimateVersion: ev });
     res.json(result);
   });
 
@@ -1363,20 +1416,34 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
       res.status(422).json(formatZod(parsed.error));
       return;
     }
+    try {
+      validateOpenRouterBaseUrl(parsed.data.baseUrl);
+    } catch (err) {
+      res.status(422).json({
+        code: 'INVALID_OPENROUTER_URL',
+        message:
+          err instanceof Error
+            ? err.message
+            : 'Недопустимый адрес OpenRouter (разрешён только HTTPS на официальных доменах OpenRouter).',
+      });
+      return;
+    }
     const db = store.getState();
     db.openRouter = parsed.data;
     store.persist();
     res.json(getPublicOpenRouterSettings(db.openRouter));
   });
 
-  // --- P7 Storage Backup & Restore ---
-  router.get('/storage/backup', (_req, res) => {
-    const envelope = store.exportBackup();
+  // --- P7 / P7.1 Storage Backup & Restore (Full archive with original estimates OR database_only) ---
+  router.get('/storage/backup', (req, res) => {
+    const scope = req.query.scope === 'database_only' ? 'database_only' : 'full';
+    const envelope = store.exportBackup({ scope });
     const stamp = envelope.exportedAt.slice(0, 19).replace(/[:T]/g, '-');
+    const suffix = scope === 'full' ? 'Full' : 'DBOnly';
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.setHeader(
       'Content-Disposition',
-      `attachment; filename="BuildPlan_Backup_${stamp}.json"`,
+      `attachment; filename="BuildPlan_Backup_${suffix}_${stamp}.json"`,
     );
     res.json(envelope);
   });
@@ -1384,13 +1451,15 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
   router.post('/storage/restore', (req, res, next) => {
     try {
       const envelope = req.body as BackupEnvelope;
-      const restored = store.importBackup(envelope);
+      const result = store.importBackupWithStats(envelope);
       res.json({
         status: 'restored',
-        projectsCount: restored.projects.length,
-        scenariosCount: restored.scenarios.length,
-        estimateVersionsCount: restored.estimateVersions.length,
-        baselinesCount: restored.baselines.length,
+        scope: result.scope,
+        projectsCount: result.db.projects.length,
+        scenariosCount: result.db.scenarios.length,
+        estimateVersionsCount: result.db.estimateVersions.length,
+        baselinesCount: result.db.baselines.length,
+        restoredFilesCount: result.restoredFilesCount,
         storageMode: store.getStorageMode(),
       });
     } catch (err) {

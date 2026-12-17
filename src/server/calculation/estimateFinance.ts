@@ -25,6 +25,40 @@ export interface ResolvedLineContractMoney {
   combinedWasRedundantTotal: boolean;
   /** Non-null warning when combinedTotal disagrees with workTotal + materialTotal beyond 0.05 RUB */
   combinedMismatchWarning: string | null;
+  /** True when workTotal or materialTotal is explicitly present on the line */
+  hasSeparateComponents: boolean;
+  /** True when an accountable line has NO money values at all (all null) or missing cached Excel formula */
+  hasUnknownAmount: boolean;
+}
+
+/**
+ * Normalizes unit strings for strict compatibility comparisons across estimate lines, norms, and rates.
+ */
+export function normalizeUnitKey(unit: string | null | undefined): string {
+  const raw = (unit ?? '').trim().toLowerCase().replace(/\s+/g, '');
+  if (!raw) return '';
+  if (raw === 'м2' || raw === 'кв.м' || raw === 'квм' || raw === 'm2' || raw === 'm²' || raw === 'м²') {
+    return 'м²';
+  }
+  if (raw === 'м3' || raw === 'куб.м' || raw === 'кубм' || raw === 'm3' || raw === 'm³' || raw === 'м³') {
+    return 'м³';
+  }
+  if (raw === 'п.м.' || raw === 'п.м' || raw === 'пм' || raw === 'м.п.' || raw === 'м.п' || raw === 'мп' || raw === 'м') {
+    return 'м';
+  }
+  if (raw === 'шт.' || raw === 'шт' || raw === 'ед.' || raw === 'ед') {
+    return 'шт';
+  }
+  if (raw === 'компл.' || raw === 'компл' || raw === 'к-т') {
+    return 'компл';
+  }
+  if (raw === 'тн' || raw === 'т.' || raw === 'т') {
+    return 'т';
+  }
+  if (raw === 'кг.' || raw === 'кг') {
+    return 'кг';
+  }
+  return raw;
 }
 
 export function isAccountableRowType(rowType: EstimateLine['rowType']): boolean {
@@ -62,6 +96,8 @@ export function resolveEstimateLineContractMoney(line: EstimateLine): ResolvedLi
       customerSuppliedInfo: zero,
       combinedWasRedundantTotal: false,
       combinedMismatchWarning: null,
+      hasSeparateComponents: false,
+      hasUnknownAmount: false,
     };
   }
 
@@ -76,6 +112,7 @@ export function resolveEstimateLineContractMoney(line: EstimateLine): ResolvedLi
   const hasSeparateWork = wDec !== null;
   const hasSeparateMat = mDec !== null;
   const hasAnySeparate = hasSeparateWork || hasSeparateMat;
+  const hasUnknownAmount = (wDec === null && mDec === null && cDec === null) || Boolean(line.missingCachedValue);
 
   let combinedWasRedundantTotal = false;
   let combinedMismatchWarning: string | null = null;
@@ -107,6 +144,8 @@ export function resolveEstimateLineContractMoney(line: EstimateLine): ResolvedLi
         customerSuppliedInfo: roundMoney(rawMaterialValue),
         combinedWasRedundantTotal,
         combinedMismatchWarning,
+        hasSeparateComponents: hasAnySeparate,
+        hasUnknownAmount,
       };
     }
 
@@ -120,6 +159,8 @@ export function resolveEstimateLineContractMoney(line: EstimateLine): ResolvedLi
       customerSuppliedInfo: zero,
       combinedWasRedundantTotal,
       combinedMismatchWarning,
+      hasSeparateComponents: hasAnySeparate,
+      hasUnknownAmount,
     };
   }
 
@@ -159,6 +200,8 @@ export function resolveEstimateLineContractMoney(line: EstimateLine): ResolvedLi
     customerSuppliedInfo: custInfo,
     combinedWasRedundantTotal,
     combinedMismatchWarning,
+    hasSeparateComponents: hasAnySeparate,
+    hasUnknownAmount,
   };
 }
 

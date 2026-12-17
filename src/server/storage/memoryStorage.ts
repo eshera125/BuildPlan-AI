@@ -35,14 +35,20 @@ export class MemoryMvpStorage implements MvpStorageAdapter {
     this.snapshot = structuredClone(db);
   }
 
-  exportBackup(currentDb: PersistedMvpDatabase): BackupEnvelope {
+  exportBackup(
+    currentDb: PersistedMvpDatabase,
+    options?: { scope?: 'full' | 'database_only'; embeddedFiles?: BackupEnvelope['embeddedFiles'] },
+  ): BackupEnvelope {
     const cloned = structuredClone(currentDb);
+    const scope = options?.scope ?? (options?.embeddedFiles ? 'full' : 'database_only');
     return {
-      format: 'buildplan-ai-backup-v1',
+      format: scope === 'full' ? 'buildplan-ai-backup-v2' : 'buildplan-ai-backup-v1',
+      scope,
       exportedAt: new Date().toISOString(),
       schemaVersion: cloned.schemaVersion,
       sha256: crypto.createHash('sha256').update(JSON.stringify(cloned)).digest('hex'),
       data: cloned,
+      ...(options?.embeddedFiles ? { embeddedFiles: options.embeddedFiles } : {}),
     };
   }
 

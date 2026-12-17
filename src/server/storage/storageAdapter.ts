@@ -22,12 +22,22 @@ export class StoragePersistenceError extends Error {
   }
 }
 
+export interface EmbeddedBackupFile {
+  sourceFileId: string;
+  storedRelativePath: string;
+  originalName: string;
+  sha256: string;
+  contentBase64: string;
+}
+
 export interface BackupEnvelope {
-  format: 'buildplan-ai-backup-v1';
+  format: 'buildplan-ai-backup-v1' | 'buildplan-ai-backup-v2';
+  scope?: 'full' | 'database_only';
   exportedAt: string;
   schemaVersion: number;
   sha256: string;
   data: PersistedMvpDatabase;
+  embeddedFiles?: EmbeddedBackupFile[];
 }
 
 export interface MvpStorageAdapter {
@@ -35,7 +45,10 @@ export interface MvpStorageAdapter {
   readonly location: string;
   load(): PersistedMvpDatabase | null;
   save(db: PersistedMvpDatabase): void;
-  exportBackup(currentDb: PersistedMvpDatabase): BackupEnvelope;
+  exportBackup(
+    currentDb: PersistedMvpDatabase,
+    options?: { scope?: 'full' | 'database_only'; embeddedFiles?: EmbeddedBackupFile[] },
+  ): BackupEnvelope;
   importBackup(envelope: BackupEnvelope): PersistedMvpDatabase;
   close(): void;
 }

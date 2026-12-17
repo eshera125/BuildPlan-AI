@@ -82,6 +82,18 @@ export function EconomicsScenariosTab({
     onUpdateScenario({ resourcePools: nextPools, operations: nextOps });
   };
 
+  const updatePoolRetention = (
+    poolId: string,
+    field: 'retentionStart' | 'retentionEnd',
+    value: string,
+  ) => {
+    if (isFrozen) return;
+    const nextPools = activeScenario.resourcePools.map((p) =>
+      p.id === poolId ? { ...p, [field]: value || null } : p,
+    );
+    onUpdateScenario({ resourcePools: nextPools });
+  };
+
   const handleRunExplorer = async () => {
     setExploring(true);
     setError(null);
@@ -298,6 +310,34 @@ export function EconomicsScenariosTab({
                       <option value="temporary_staff">Временный найм</option>
                     </select>
                   </div>
+                  {pool.paymentMode === 'salary' && (
+                    <div className="grid grid-cols-2 gap-2 border-t border-slate-100 pt-2 text-[11px]">
+                      <div>
+                        <label className="block text-slate-500">Содержание с (опц.)</label>
+                        <input
+                          type="date"
+                          disabled={isFrozen}
+                          value={pool.retentionStart ?? ''}
+                          onChange={(e) =>
+                            updatePoolRetention(pool.id, 'retentionStart', e.target.value)
+                          }
+                          className="mt-0.5 w-full rounded border border-slate-200 px-1.5 py-0.5 font-mono text-[11px] disabled:bg-slate-50"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-slate-500">Содержание по (опц.)</label>
+                        <input
+                          type="date"
+                          disabled={isFrozen}
+                          value={pool.retentionEnd ?? ''}
+                          onChange={(e) =>
+                            updatePoolRetention(pool.id, 'retentionEnd', e.target.value)
+                          }
+                          className="mt-0.5 w-full rounded border border-slate-200 px-1.5 py-0.5 font-mono text-[11px] disabled:bg-slate-50"
+                        />
+                      </div>
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -423,6 +463,30 @@ export function EconomicsScenariosTab({
                 disabled={isFrozen}
                 value={activeScenario.monthlyOverhead}
                 onChange={(e) => onUpdateScenario({ monthlyOverhead: e.target.value })}
+                className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono text-xs disabled:bg-slate-50"
+              />
+            </div>
+            <div>
+              <label className="block font-medium text-slate-700">Период накладных с (опц.)</label>
+              <input
+                type="date"
+                disabled={isFrozen}
+                value={activeScenario.overheadStartDate ?? ''}
+                onChange={(e) =>
+                  onUpdateScenario({ overheadStartDate: e.target.value || null })
+                }
+                className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono text-xs disabled:bg-slate-50"
+              />
+            </div>
+            <div>
+              <label className="block font-medium text-slate-700">Период накладных по (опц.)</label>
+              <input
+                type="date"
+                disabled={isFrozen}
+                value={activeScenario.overheadEndDate ?? ''}
+                onChange={(e) =>
+                  onUpdateScenario({ overheadEndDate: e.target.value || null })
+                }
                 className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono text-xs disabled:bg-slate-50"
               />
             </div>
@@ -666,15 +730,22 @@ export function EconomicsScenariosTab({
         {exploreResult && (
           <div className="space-y-3">
             <div className="text-xs text-slate-600">
-              Проверено вариантов: <strong>{exploreResult.exploredCount}</strong> · Подходят под цель:{' '}
-              <strong>{exploreResult.feasibleCount}</strong>.{' '}
-              <span className="text-slate-500">{exploreResult.disclaimer}</span>
+              Проверено вариантов: <strong>{exploreResult.exploredCount}</strong> · Подтверждено:{' '}
+              <strong className="text-emerald-700">
+                {exploreResult.confirmedFeasibleCount ?? exploreResult.feasibleCount}
+              </strong>
+              {' · '}Предварительных:{' '}
+              <strong className="text-amber-700">
+                {exploreResult.preliminaryFeasibleCount ?? 0}
+              </strong>
+              . <span className="text-slate-500">{exploreResult.disclaimer}</span>
             </div>
             <div className="overflow-x-auto rounded-lg border border-slate-200">
               <table className="w-full text-left text-xs">
                 <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
                   <tr>
                     <th className="px-3 py-2">Состав пулов</th>
+                    <th className="px-3 py-2">Статус</th>
                     <th className="px-3 py-2">Окончание</th>
                     <th className="px-3 py-2 text-right">Пик чел.</th>
                     <th className="px-3 py-2 text-right">Себестоимость</th>
@@ -684,34 +755,64 @@ export function EconomicsScenariosTab({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {exploreResult.candidates.slice(0, 10).map((c) => (
-                    <tr key={c.id} className={c.meetsTarget ? 'bg-emerald-50/30' : ''}>
-                      <td className="px-3 py-2 font-medium text-slate-900">
-                        {c.poolSummary}
-                        {c.workWeekDays ? ` · ${c.workWeekDays}-дн.` : ''}
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-2 font-mono tabular-nums">
-                        {formatRuDate(c.workFinishDate)}
-                      </td>
-                      <td className="px-3 py-2 text-right font-mono tabular-nums">{c.peakHeadcount}</td>
-                      <td className="whitespace-nowrap px-3 py-2 text-right font-mono tabular-nums">
-                        {formatRub(c.costTotal)}
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-2 text-right font-mono tabular-nums">
-                        {formatPct(c.marginPct)}
-                      </td>
-                      <td className="px-3 py-2 text-slate-600">{c.reason}</td>
-                      <td className="px-3 py-2 text-right">
-                        <button
-                          type="button"
-                          onClick={() => applyCandidate(c)}
-                          className="whitespace-nowrap rounded border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-800 hover:bg-slate-50"
-                        >
-                          Применить
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
+                  {exploreResult.candidates.slice(0, 10).map((c) => {
+                    const status =
+                      c.feasibilityStatus ?? (c.meetsTarget ? 'confirmed' : 'infeasible');
+                    return (
+                      <tr
+                        key={c.id}
+                        className={
+                          status === 'confirmed'
+                            ? 'bg-emerald-50/30'
+                            : status === 'preliminary'
+                              ? 'bg-amber-50/30'
+                              : ''
+                        }
+                      >
+                        <td className="px-3 py-2 font-medium text-slate-900">
+                          {c.poolSummary}
+                          {c.workWeekDays ? ` · ${c.workWeekDays}-дн.` : ''}
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-2">
+                          <span
+                            className={`font-semibold ${
+                              status === 'confirmed'
+                                ? 'text-emerald-700'
+                                : status === 'preliminary'
+                                  ? 'text-amber-700'
+                                  : 'text-rose-700'
+                            }`}
+                          >
+                            {status === 'confirmed'
+                              ? 'Подтверждён'
+                              : status === 'preliminary'
+                                ? 'Предварительный'
+                                : 'Не подходит'}
+                          </span>
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-2 font-mono tabular-nums">
+                          {formatRuDate(c.workFinishDate)}
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono tabular-nums">{c.peakHeadcount}</td>
+                        <td className="whitespace-nowrap px-3 py-2 text-right font-mono tabular-nums">
+                          {formatRub(c.costTotal)}
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-2 text-right font-mono tabular-nums">
+                          {formatPct(c.marginPct)}
+                        </td>
+                        <td className="px-3 py-2 text-slate-600">{c.reason}</td>
+                        <td className="px-3 py-2 text-right">
+                          <button
+                            type="button"
+                            onClick={() => applyCandidate(c)}
+                            className="whitespace-nowrap rounded border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-800 hover:bg-slate-50"
+                          >
+                            Применить
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

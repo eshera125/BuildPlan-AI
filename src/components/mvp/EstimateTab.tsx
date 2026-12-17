@@ -14,7 +14,9 @@ import {
 } from 'lucide-react';
 import type { SupplyMode, TaxBasis } from '../../shared/contracts';
 import type {
+  AiClassificationItem,
   AiClassificationResponse,
+  AiDependencySuggestion,
   CatalogState,
   ColumnMapping,
   EstimateLine,
@@ -105,10 +107,14 @@ export function EstimateTab({
   const [showPriceAdjuster, setShowPriceAdjuster] = useState(false);
   const [adjMode, setAdjMode] = useState<'target_delta' | 'percent'>('target_delta');
   const [adjValue, setAdjValue] = useState('400000');
-  const [adjField, setAdjField] = useState<'work' | 'material' | 'combined'>('work');
+  const [adjField, setAdjField] = useState<'work' | 'material' | 'combined' | 'work_and_material'>('work');
   const [adjLabel, setAdjLabel] = useState('Корректировка расценок');
   const [isBusy, setIsBusy] = useState(false);
   const [classification, setClassification] = useState<AiClassificationResponse | null>(null);
+  const [reviewItems, setReviewItems] = useState<AiClassificationItem[]>([]);
+  const [confirmedItemIds, setConfirmedItemIds] = useState<Set<string>>(new Set());
+  const [reviewDeps, setReviewDeps] = useState<AiDependencySuggestion[]>([]);
+  const [confirmedDepKeys, setConfirmedDepKeys] = useState<Set<string>>(new Set());
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -272,19 +278,92 @@ export function EstimateTab({
     }
   };
 
-  const handleClassify = async (useOpenRouter: boolean) => {
+  const depKey = (d: AiDependencySuggestion) =>
+    `${d.predecessorWorkTypeCode}=>${d.successorWorkTypeCode}`;
+
+  const openClassificationReview = (resp: AiClassificationResponse) => {
+    setClassification(resp);
+    setReviewItems(resp.items.map((it) => ({ ...it })));
+    // Only pre-check items already confirmed by the local catalog; AI proposals must be explicitly confirmed by the user.
+    const preConfirmed = new Set<string>(
+      resp.items
+        .filter(
+          (it) =>
+            it.source === 'catalog_rule' &&
+            it.confirmationStatus === 'confirmed' &&
+            Boolean(it.workTypeCode),
+        )
+        .map((it) => it.lineId),
+    );
+    setConfirmedItemIds(preConfirmed);
+    const deps = (resp.dependencySuggestions ?? []).map((d) => ({ ...d }));
+    setReviewDeps(deps);
+    setConfirmedDepKeys(
+      new Set<string>(
+        deps.filter((d) => d.source === 'catalog_rule').map((d) => depKey(d)),
+      ),
+    );
+  };
+
+  const closeClassificationReview = () => {
+    setClassification(null);
+    setReviewItems([]);
+    setConfirmedItemIds(new Set());
+    setReviewDeps([]);
+    setConfirmedDepKeys(new Set());
+  };
+
+  const updateReviewItem = (lineId: string, patch: Partial<AiClassificationItem>) => {
+    setReviewItems((prev) =>
+      prev.map((it) => (it.lineId === lineId ? { ...it, ...patch } : it)),
+    );
+  };
+
+  const toggleConfirmReviewItem = (lineId: string) => {
+    setConfirmedItemIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(lineId)) next.delete(lineId);
+      else next.add(lineId);
+      return next;
+    });
+  };
+
+  const toggleConfirmDep = (key: string) => {
+    setConfirmedDepKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const handleClassify = async (mode: 'local' | 'openrouter' | 'hybrid') => {
     if (!activeVersion) return;
     setIsBusy(true);
     setError(null);
     setNotice(null);
     try {
-      const resp = await classifyEstimateVersion(activeVersion.id, { useOpenRouter });
-      setClassification(resp);
-      setNotice(
-        resp.usedProvider === 'openrouter'
-          ? `Классификация через OpenRouter (${resp.model}) завершена: ${resp.items.length} позиций. Проверьте и примените вручную.`
-          : `Локальное сопоставление по справочнику завершено: ${resp.items.length} позиций (${resp.unmatchedLineIds.length} требуют проверки).`,
-      );
+      const resp = await classifyEstimateVersion(activeVersion.id, {
+        mode,
+        useOpenRouter: mode === 'openrouter',
+      });
+      openClassificationReview(resp);
+      const aiProposalsCount = resp.items.filter(
+        (it) => it.source === 'openrouter_ai' || it.confirmationStatus === 'unconfirmed_proposal',
+      ).length;
+      if (resp.usedProvider === 'hybrid') {
+        setNotice(
+          `Гибридный анализ завершён: всего ${resp.items.length} позиций (подтверждённые из справочника отмечены, ${aiProposalsCount} предложений OpenRouter требуют индивидуальной проверки и подтверждения).`,
+        );
+      } else if (resp.usedProvider === 'openrouter') {
+        setNotice(
+          `Полная классификация через OpenRouter (${resp.model}) завершена: ${resp.items.length} позиций. Отредактируйте при необходимости и отметьте подтверждённые позиции перед применением или сохранением в справочник.`,
+        );
+      } else {
+        setNotice(
+          `Локальное сопоставление по справочнику завершено: ${resp.items.length} позиций (${resp.unmatchedLineIds.length} не распознаны).`,
+        );
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Ошибка классификации.');
     } finally {
@@ -294,7 +373,12 @@ export function EstimateTab({
 
   const handleApplyClassificationToDraft = async () => {
     if (!activeVersion || !classification || activeVersion.status === 'confirmed') return;
-    const byId = new Map(classification.items.map((i) => [i.lineId, i]));
+    const confirmedList = reviewItems.filter((it) => confirmedItemIds.has(it.lineId));
+    if (confirmedList.length === 0) {
+      setError('Отметьте галочками хотя бы одну подтверждённую позицию для применения к черновику.');
+      return;
+    }
+    const byId = new Map(confirmedList.map((i) => [i.lineId, i]));
     const nextLines = activeVersion.lines.map((l) => {
       const item = byId.get(l.id);
       if (!item) return l;
@@ -304,14 +388,15 @@ export function EstimateTab({
         section: item.section || l.section,
         groupLabel: item.groupLabel,
         workTypeCode: item.workTypeCode,
-        confidence: item.confidence,
+        confidence: item.source === 'openrouter_ai' ? ('manual' as const) : item.confidence,
       };
     });
     setIsBusy(true);
+    setError(null);
     try {
       await updateDraftEstimateLines(activeVersion.id, nextLines);
-      setClassification(null);
-      setNotice('Результаты классификации применены к черновику сметы.');
+      closeClassificationReview();
+      setNotice(`К черновику сметы применены ${confirmedList.length} подтверждённых позиций.`);
       await onWorkspaceChanged();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Не удалось применить классификацию.');
@@ -323,23 +408,37 @@ export function EstimateTab({
   const handleLearnCatalog = async () => {
     if (!activeVersion || !classification) return;
     const lineById = new Map(activeVersion.lines.map((l) => [l.id, l]));
-    const mappings = classification.items
-      .filter((it) => it.workTypeCode || it.proposedWorkType)
+    const mappings = reviewItems
+      .filter((it) => confirmedItemIds.has(it.lineId) && (it.workTypeCode || it.proposedWorkType))
       .map((it) => {
         const line = lineById.get(it.lineId);
         return {
           description: line?.description ?? it.groupLabel,
-          workTypeCode: it.workTypeCode,
+          workTypeCode: it.workTypeCode || null,
           newWorkTypeLabel: it.workTypeCode ? null : it.proposedWorkType ?? it.groupLabel,
           section: it.section || line?.section || 'Общестрой',
           unit: line?.normalizedUnit || line?.originalUnit || 'шт',
-          normPerShift: it.proposedNormPerShift ?? null,
+          normPerShift: it.proposedNormPerShift?.trim() || null,
           crewSize: it.proposedCrewSize ?? null,
-          pieceRate: it.proposedPieceRate ?? null,
+          pieceRate: it.proposedPieceRate?.trim() || null,
+          confirmedByUser: true,
         };
       });
-    if (mappings.length === 0 && (!classification.dependencySuggestions || classification.dependencySuggestions.length === 0)) {
-      setError('Нет подтверждаемых сопоставлений или зависимостей для сохранения в справочник.');
+    const dependencies = reviewDeps
+      .filter((d) => confirmedDepKeys.has(depKey(d)))
+      .map((d) => ({
+        predecessorWorkTypeCode: d.predecessorWorkTypeCode,
+        successorWorkTypeCode: d.successorWorkTypeCode,
+        lagDays: d.lagDays,
+        lagCalendar: d.lagCalendar,
+        rationale: d.rationale,
+        confirmedByUser: true,
+      }));
+
+    if (mappings.length === 0 && dependencies.length === 0) {
+      setError(
+        'Отметьте галочками позиции и/или технологические связи, которые вы подтверждаете для записи в справочник.',
+      );
       return;
     }
     setIsBusy(true);
@@ -347,10 +446,10 @@ export function EstimateTab({
     try {
       const resp = await learnCatalogMappings({
         mappings,
-        dependencies: classification.dependencySuggestions ?? [],
+        dependencies,
       });
       setNotice(
-        `Справочник пополнен: видов работ +${resp.summary.addedWorkTypes}, синонимов +${resp.summary.addedAliases}, норм +${resp.summary.addedNorms}, ставок +${resp.summary.addedRates}, связей +${resp.summary.addedDeps}.`,
+        `Подтверждённые данные записаны в справочник: видов работ +${resp.summary.addedWorkTypes}, синонимов +${resp.summary.addedAliases}, норм +${resp.summary.addedNorms}, ставок +${resp.summary.addedRates}, связей +${resp.summary.addedDeps}.`,
       );
       await onWorkspaceChanged();
     } catch (err) {
@@ -367,21 +466,42 @@ export function EstimateTab({
     setNotice(null);
     try {
       if (activeVersion.status === 'draft') {
-        const resp = await classifyEstimateVersion(activeVersion.id, { useOpenRouter: false });
-        const byId = new Map(resp.items.map((i) => [i.lineId, i]));
-        const nextLines = activeVersion.lines.map((l) => {
-          const item = byId.get(l.id);
-          if (!item || !item.workTypeCode) return l;
-          return {
-            ...l,
-            rowType: item.rowType,
-            section: item.section || l.section,
-            groupLabel: item.groupLabel,
-            workTypeCode: item.workTypeCode,
-            confidence: item.confidence,
-          };
-        });
-        await updateDraftEstimateLines(activeVersion.id, nextLines);
+        // Hybrid by default: confirmed catalog first, OpenRouter only for unknown/ambiguous lines when configured & consented
+        const resp = await classifyEstimateVersion(activeVersion.id, { mode: 'hybrid' });
+        const confirmedMatches = resp.items.filter(
+          (i) =>
+            i.source === 'catalog_rule' &&
+            i.confirmationStatus === 'confirmed' &&
+            Boolean(i.workTypeCode),
+        );
+        const byId = new Map(confirmedMatches.map((i) => [i.lineId, i]));
+        if (byId.size > 0) {
+          const nextLines = activeVersion.lines.map((l) => {
+            const item = byId.get(l.id);
+            if (!item || !item.workTypeCode) return l;
+            return {
+              ...l,
+              rowType: item.rowType,
+              section: item.section || l.section,
+              groupLabel: item.groupLabel,
+              workTypeCode: item.workTypeCode,
+              confidence: item.confidence,
+            };
+          });
+          await updateDraftEstimateLines(activeVersion.id, nextLines);
+        }
+
+        const unconfirmedAiProposals = resp.items.filter(
+          (i) => i.source === 'openrouter_ai' || i.confirmationStatus === 'unconfirmed_proposal',
+        );
+        if (unconfirmedAiProposals.length > 0) {
+          openClassificationReview(resp);
+          await onWorkspaceChanged();
+          setNotice(
+            `Применены подтверждённые позиции справочника (${byId.size}). Для ${unconfirmedAiProposals.length} неизвестных/неоднозначных позиций получены предложения OpenRouter — отредактируйте и подтвердите нужные строки ниже, затем сформируйте операции.`,
+          );
+          return;
+        }
       }
       await onGenerateScenarioOps(activeVersion.id, 'overview');
     } catch (err) {
@@ -408,8 +528,12 @@ export function EstimateTab({
       });
       setShowPriceAdjuster(false);
       setSelectedLineIds(new Set());
+      const actualDeltaLabel =
+        created.actualContractDelta !== undefined && created.actualContractDelta !== null
+          ? ` Фактическая дельта договора: ${formatRub(created.actualContractDelta)}.`
+          : '';
       setNotice(
-        `Создана новая версия v${created.versionNumber} без изменения v${activeVersion.versionNumber}. Остаток округления: ${created.roundingRemainder ?? '0.00'} ₽.`,
+        `Создана новая версия v${created.versionNumber} без изменения v${activeVersion.versionNumber}.${actualDeltaLabel} Остаток округления: ${created.roundingRemainder ?? '0.00'} ₽.`,
       );
       await onWorkspaceChanged();
       onSelectVersion(created.id);
@@ -834,24 +958,24 @@ export function EstimateTab({
               <button
                 type="button"
                 disabled={isBusy}
-                onClick={() => handleClassify(false)}
+                onClick={() => handleClassify('local')}
                 className="whitespace-nowrap rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
               >
-                Сопоставить по справочнику
+                Локально (справочник)
               </button>
               <button
                 type="button"
                 disabled={isBusy}
-                onClick={() => handleClassify(true)}
+                onClick={() => handleClassify('openrouter')}
                 title={
                   openRouterSettings.apiKeyConfigured
-                    ? 'Запустить классификацию OpenRouter'
+                    ? 'Полная классификация всех строк через OpenRouter'
                     : 'Требуется OPENROUTER_API_KEY и согласие в Настройках'
                 }
                 className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
               >
                 <Sparkles className="h-3.5 w-3.5 text-blue-700" />
-                Классификация OpenRouter
+                Полный ИИ (OpenRouter)
               </button>
               <button
                 type="button"
@@ -865,6 +989,7 @@ export function EstimateTab({
                 type="button"
                 disabled={isBusy}
                 onClick={handleFastTrackCalculate}
+                title="Сначала применяет подтверждённый справочник; для неизвестных и неоднозначных позиций предлагает OpenRouter (при настроенном ключе и согласии)"
                 className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg bg-blue-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-50"
               >
                 <Zap className="h-3.5 w-3.5" />
@@ -955,35 +1080,60 @@ export function EstimateTab({
 
           {/* CLASSIFICATION REVIEW PANEL */}
           {classification && (
-            <div className="rounded-xl border border-blue-200 bg-blue-50/40 p-4 text-xs">
+            <div className="space-y-3 rounded-xl border border-blue-200 bg-blue-50/40 p-4 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="font-bold text-slate-900">
-                  Предложения классификации ({classification.items.length} строк ·{' '}
-                  {classification.usedProvider === 'openrouter' ? 'OpenRouter AI' : 'Локальный справочник'})
+                <div>
+                  <div className="font-bold text-slate-900">
+                    Проверка и подтверждение сопоставлений ({reviewItems.length} строк ·{' '}
+                    {classification.usedProvider === 'hybrid'
+                      ? 'Гибрид: справочник + OpenRouter'
+                      : classification.usedProvider === 'openrouter'
+                        ? `OpenRouter AI (${classification.model ?? ''})`
+                        : 'Локальный справочник'}
+                    )
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-slate-600">
+                    Подтверждено пользователем: <strong>{confirmedItemIds.size}</strong> из {reviewItems.length} позиций ·{' '}
+                    связей: <strong>{confirmedDepKeys.size}</strong> из {reviewDeps.length}. Неподтверждённые предложения ИИ не записываются в справочник.
+                  </div>
                 </div>
                 <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setConfirmedItemIds(new Set(reviewItems.map((it) => it.lineId)))}
+                    className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] text-slate-700 hover:bg-slate-50"
+                  >
+                    Отметить все
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmedItemIds(new Set())}
+                    className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] text-slate-700 hover:bg-slate-50"
+                  >
+                    Снять все
+                  </button>
                   {activeVersion.status === 'draft' && (
                     <button
                       type="button"
-                      disabled={isBusy}
+                      disabled={isBusy || confirmedItemIds.size === 0}
                       onClick={handleApplyClassificationToDraft}
                       className="rounded-lg bg-blue-700 px-3 py-1.5 font-semibold text-white hover:bg-blue-800 disabled:opacity-50"
                     >
-                      Применить к черновику
+                      Применить подтверждённые к черновику ({confirmedItemIds.size})
                     </button>
                   )}
                   <button
                     type="button"
-                    disabled={isBusy}
+                    disabled={isBusy || (confirmedItemIds.size === 0 && confirmedDepKeys.size === 0)}
                     onClick={handleLearnCatalog}
                     className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-white px-3 py-1.5 font-medium text-emerald-800 hover:bg-emerald-50 disabled:opacity-50"
                   >
                     <BookmarkPlus className="h-3.5 w-3.5" />
-                    Сохранить в справочник
+                    Сохранить подтверждённые в справочник
                   </button>
                   <button
                     type="button"
-                    onClick={() => setClassification(null)}
+                    onClick={closeClassificationReview}
                     className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-slate-700"
                   >
                     Закрыть
@@ -991,49 +1141,180 @@ export function EstimateTab({
                 </div>
               </div>
               {classification.warnings.length > 0 && (
-                <div className="mt-2 text-amber-800">{classification.warnings.join(' · ')}</div>
+                <div className="text-amber-800">{classification.warnings.join(' · ')}</div>
               )}
-              {classification.dependencySuggestions && classification.dependencySuggestions.length > 0 && (
-                <div className="mt-2 rounded-md border border-blue-200 bg-white px-3 py-2 text-[11px] text-slate-700">
-                  <span className="font-semibold text-slate-900">
-                    Предложенные технологические связи ({classification.dependencySuggestions.length}):
-                  </span>{' '}
-                  {classification.dependencySuggestions
-                    .slice(0, 6)
-                    .map(
-                      (d) =>
-                        `${d.predecessorWorkTypeCode} → ${d.successorWorkTypeCode}${d.lagDays ? ` (+${d.lagDays} дн.)` : ''}`,
-                    )
-                    .join(' · ')}
+              {reviewDeps.length > 0 && (
+                <div className="space-y-1.5 rounded-md border border-blue-200 bg-white px-3 py-2 text-[11px] text-slate-700">
+                  <div className="font-semibold text-slate-900">
+                    Предложенные технологические зависимости (отметьте для записи в справочник):
+                  </div>
+                  <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                    {reviewDeps.map((d, idx) => {
+                      const key = depKey(d);
+                      return (
+                        <label
+                          key={`${key}-${idx}`}
+                          className="flex items-center justify-between gap-2 rounded border border-slate-100 bg-slate-50/70 px-2 py-1"
+                        >
+                          <span className="flex items-center gap-1.5">
+                            <input
+                              type="checkbox"
+                              checked={confirmedDepKeys.has(key)}
+                              onChange={() => toggleConfirmDep(key)}
+                              className="h-3.5 w-3.5 rounded border-slate-300"
+                            />
+                            <span className="font-mono font-medium text-slate-900">
+                              {d.predecessorWorkTypeCode} → {d.successorWorkTypeCode}
+                            </span>
+                            <span className="text-slate-500">
+                              ({d.source === 'openrouter_ai' ? 'ИИ' : 'каталог'})
+                            </span>
+                          </span>
+                          <span className="flex items-center gap-1">
+                            <span className="text-slate-500">Лаг:</span>
+                            <input
+                              type="number"
+                              min={0}
+                              max={60}
+                              value={d.lagDays}
+                              onChange={(e) =>
+                                setReviewDeps((prev) =>
+                                  prev.map((item, i) =>
+                                    i === idx ? { ...item, lagDays: Math.max(0, Number(e.target.value) || 0) } : item,
+                                  ),
+                                )
+                              }
+                              className="w-12 rounded border border-slate-300 bg-white px-1 py-0.5 font-mono text-[11px]"
+                            />
+                            <span className="text-slate-500">дн.</span>
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
                 </div>
               )}
-              <div className="mt-3 max-h-48 overflow-auto rounded-lg border border-slate-200 bg-white">
+              <div className="max-h-72 overflow-auto rounded-lg border border-slate-200 bg-white">
                 <table className="w-full text-left text-xs">
-                  <thead className="bg-slate-50 text-slate-600">
+                  <thead className="sticky top-0 bg-slate-50 text-slate-600">
                     <tr>
-                      <th className="px-3 py-1.5">Раздел / Группа</th>
-                      <th className="px-3 py-1.5">Код вида работ</th>
-                      <th className="px-3 py-1.5">Обоснование</th>
-                      <th className="px-3 py-1.5">Проверка</th>
+                      <th className="w-10 px-2 py-1.5 text-center">Подтв.</th>
+                      <th className="px-2 py-1.5">Позиция / Источник</th>
+                      <th className="px-2 py-1.5">Вид работ (код / новый)</th>
+                      <th className="px-2 py-1.5">Норма/см</th>
+                      <th className="px-2 py-1.5">Чел.</th>
+                      <th className="px-2 py-1.5">Ставка ₽</th>
+                      <th className="px-2 py-1.5">Обоснование</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {classification.items.map((it) => (
-                      <tr key={it.lineId}>
-                        <td className="px-3 py-1.5">
-                          {it.section} · {it.groupLabel}
-                        </td>
-                        <td className="px-3 py-1.5 font-mono">{it.workTypeCode ?? '—'}</td>
-                        <td className="px-3 py-1.5 text-slate-600">{it.rationale}</td>
-                        <td className="px-3 py-1.5">
-                          {it.needsReview ? (
-                            <span className="font-medium text-amber-700">Нужна проверка</span>
-                          ) : (
-                            <span className="text-emerald-700">Ок</span>
-                          )}
-                        </td>
-                      </tr>
-                    ))}
+                    {reviewItems.map((it) => {
+                      const srcLine = activeVersion.lines.find((l) => l.id === it.lineId);
+                      const isConfirmed = confirmedItemIds.has(it.lineId);
+                      const isAiProposal =
+                        it.source === 'openrouter_ai' || it.confirmationStatus === 'unconfirmed_proposal';
+                      return (
+                        <tr key={it.lineId} className={isConfirmed ? 'bg-emerald-50/30' : ''}>
+                          <td className="px-2 py-1.5 text-center">
+                            <input
+                              type="checkbox"
+                              checked={isConfirmed}
+                              onChange={() => toggleConfirmReviewItem(it.lineId)}
+                              aria-label={`Подтвердить ${srcLine?.description ?? it.groupLabel}`}
+                              className="h-3.5 w-3.5 rounded border-slate-300"
+                            />
+                          </td>
+                          <td className="max-w-[220px] px-2 py-1.5">
+                            <div className="truncate font-medium text-slate-900" title={srcLine?.description ?? it.groupLabel}>
+                              {srcLine?.description ?? it.groupLabel}
+                            </div>
+                            <div className="text-[10px] text-slate-500">
+                              {srcLine?.normalizedUnit || srcLine?.originalUnit || '—'} ·{' '}
+                              {isAiProposal ? (
+                                <span className="font-semibold text-amber-700">ИИ (не подтв.)</span>
+                              ) : (
+                                <span className="font-medium text-emerald-700">Справочник</span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="px-2 py-1.5">
+                            <select
+                              value={it.workTypeCode ?? ''}
+                              onChange={(e) =>
+                                updateReviewItem(it.lineId, {
+                                  workTypeCode: e.target.value || null,
+                                })
+                              }
+                              className="w-36 rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[11px]"
+                            >
+                              <option value="">— Новый / не задан —</option>
+                              {catalog.workTypes.map((wt) => (
+                                <option key={wt.id} value={wt.code}>
+                                  {wt.code} ({wt.baseUnit})
+                                </option>
+                              ))}
+                            </select>
+                            {!it.workTypeCode && (
+                              <input
+                                type="text"
+                                value={it.proposedWorkType ?? ''}
+                                onChange={(e) =>
+                                  updateReviewItem(it.lineId, {
+                                    proposedWorkType: e.target.value || null,
+                                  })
+                                }
+                                placeholder="Название нового вида…"
+                                className="mt-1 block w-36 rounded border border-slate-300 px-1.5 py-0.5 text-[11px]"
+                              />
+                            )}
+                          </td>
+                          <td className="px-2 py-1.5">
+                            <input
+                              type="text"
+                              value={it.proposedNormPerShift ?? ''}
+                              onChange={(e) =>
+                                updateReviewItem(it.lineId, {
+                                  proposedNormPerShift: e.target.value || null,
+                                })
+                              }
+                              placeholder="—"
+                              className="w-16 rounded border border-slate-300 px-1.5 py-0.5 font-mono text-[11px]"
+                            />
+                          </td>
+                          <td className="px-2 py-1.5">
+                            <input
+                              type="number"
+                              min={1}
+                              max={30}
+                              value={it.proposedCrewSize ?? ''}
+                              onChange={(e) =>
+                                updateReviewItem(it.lineId, {
+                                  proposedCrewSize: e.target.value ? Number(e.target.value) : null,
+                                })
+                              }
+                              placeholder="—"
+                              className="w-12 rounded border border-slate-300 px-1.5 py-0.5 font-mono text-[11px]"
+                            />
+                          </td>
+                          <td className="px-2 py-1.5">
+                            <input
+                              type="text"
+                              value={it.proposedPieceRate ?? ''}
+                              onChange={(e) =>
+                                updateReviewItem(it.lineId, {
+                                  proposedPieceRate: e.target.value || null,
+                                })
+                              }
+                              placeholder="—"
+                              className="w-20 rounded border border-slate-300 px-1.5 py-0.5 font-mono text-[11px]"
+                            />
+                          </td>
+                          <td className="max-w-[200px] px-2 py-1.5 text-[11px] text-slate-600">
+                            {it.rationale}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -1102,12 +1383,17 @@ export function EstimateTab({
                   <label className="block text-xs font-medium text-slate-700">Поле корректировки</label>
                   <select
                     value={adjField}
-                    onChange={(e) => setAdjField(e.target.value as 'work' | 'material' | 'combined')}
+                    onChange={(e) =>
+                      setAdjField(
+                        e.target.value as 'work' | 'material' | 'combined' | 'work_and_material',
+                      )
+                    }
                     className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs"
                   >
-                    <option value="work">Только работы</option>
-                    <option value="material">Только материалы</option>
-                    <option value="combined">Комплексная сумма</option>
+                    <option value="work">Только работы (обновит «Всего»)</option>
+                    <option value="material">Только материалы (обновит «Всего»)</option>
+                    <option value="work_and_material">Работы + материалы (пропорционально)</option>
+                    <option value="combined">Комплексная сумма (без раздельных колонок)</option>
                   </select>
                 </div>
                 <div className="flex items-end">

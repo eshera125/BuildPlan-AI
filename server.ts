@@ -65,7 +65,10 @@ async function startServer(): Promise<void> {
   loadLocalDotEnv();
   const runtimeEnv = detectRuntimeEnvironment();
   const app = createApiApp({ dataDir: process.env.APP_DATA_DIR });
-  const isProd = process.env.NODE_ENV === 'production';
+  const isProd =
+    process.env.NODE_ENV === 'production' ||
+    process.argv.includes('--prod') ||
+    process.argv.includes('--production');
   const port = resolvePort(isProd);
   // Default to 127.0.0.1 for local standalone Windows/Linux runs; 0.0.0.0 in Cloud Preview
   const defaultHost = runtimeEnv === 'cloud_preview' ? '0.0.0.0' : '127.0.0.1';

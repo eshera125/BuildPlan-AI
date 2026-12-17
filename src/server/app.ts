@@ -13,7 +13,7 @@ export interface AppServerOptions {
 export function createApiApp(options?: AppServerOptions): express.Express {
   const app = express();
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '16mb' }));
+  app.use(express.json({ limit: '32mb' }));
 
   const dataDir = options?.dataDir ?? process.env.APP_DATA_DIR;
   const p0Store = new P0ScenarioStore(dataDir);

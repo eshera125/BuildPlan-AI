@@ -16,6 +16,7 @@ import type { OpenRouterRuntimeConfig } from '../ai/openRouterAdapter.js';
 import type { PersistedMvpDatabase } from '../services/mvpStore.js';
 import {
   type BackupEnvelope,
+  type EmbeddedBackupFile,
   type MvpStorageAdapter,
   StoragePersistenceError,
 } from './storageAdapter.js';
@@ -398,22 +399,32 @@ export class SqliteMvpStorage implements MvpStorageAdapter {
     }
   }
 
-  exportBackup(currentDb: PersistedMvpDatabase): BackupEnvelope {
+  exportBackup(
+    currentDb: PersistedMvpDatabase,
+    options?: { scope?: 'full' | 'database_only'; embeddedFiles?: EmbeddedBackupFile[] },
+  ): BackupEnvelope {
     const cloned = structuredClone(currentDb);
+    const scope = options?.scope ?? (options?.embeddedFiles ? 'full' : 'database_only');
     return {
-      format: 'buildplan-ai-backup-v1',
+      format: scope === 'full' ? 'buildplan-ai-backup-v2' : 'buildplan-ai-backup-v1',
+      scope,
       exportedAt: new Date().toISOString(),
       schemaVersion: cloned.schemaVersion,
       sha256: computePayloadSha256(cloned),
       data: cloned,
+      ...(options?.embeddedFiles ? { embeddedFiles: options.embeddedFiles } : {}),
     };
   }
 
   importBackup(envelope: BackupEnvelope): PersistedMvpDatabase {
-    if (!envelope || envelope.format !== 'buildplan-ai-backup-v1') {
+    if (
+      !envelope ||
+      (envelope.format !== 'buildplan-ai-backup-v1' &&
+        envelope.format !== 'buildplan-ai-backup-v2')
+    ) {
       throw new StoragePersistenceError(
         'STORAGE_WRITE_ERROR',
-        'Неверный формат файла резервной копии (ожидается buildplan-ai-backup-v1).',
+        'Неверный формат файла резервной копии (ожидается buildplan-ai-backup-v1 или buildplan-ai-backup-v2).',
       );
     }
     if (!validatePersistedDatabaseShape(envelope.data)) {
@@ -432,21 +443,46 @@ export class SqliteMvpStorage implements MvpStorageAdapter {
       }
     }
 
-    // Save a safety pre-restore snapshot on disk before overwriting SQLite
-    try {
-      const existing = this.load();
-      if (existing) {
+    // Verify per-file SHA-256 checksums for all embedded source files BEFORE touching DB or disk
+    if (Array.isArray(envelope.embeddedFiles)) {
+      for (const ef of envelope.embeddedFiles) {
+        if (!ef.sourceFileId || !ef.storedRelativePath || typeof ef.contentBase64 !== 'string') {
+          throw new StoragePersistenceError(
+            'STORAGE_WRITE_ERROR',
+            'Повреждена структура вложенного файла сметы в резервной копии.',
+          );
+        }
+        const buf = Buffer.from(ef.contentBase64, 'base64');
+        const actualFileSha = crypto.createHash('sha256').update(buf).digest('hex');
+        if (ef.sha256 && actualFileSha !== ef.sha256) {
+          throw new StoragePersistenceError(
+            'STORAGE_WRITE_ERROR',
+            `Контрольная сумма вложенного файла «${ef.originalName || ef.sourceFileId}» (SHA-256) не совпадает — восстановление отменено.`,
+          );
+        }
+      }
+    }
+
+    // P7.1: Mandatory safety pre-restore backup when existing data is present!
+    // If writing the pre-restore snapshot fails, ABORT restore without overwriting SQLite!
+    const existing = this.load();
+    if (existing) {
+      try {
         fs.mkdirSync(this.backupsDir, { recursive: true });
         const stamp = new Date().toISOString().replace(/[:.]/g, '-');
         const preRestoreFile = path.join(this.backupsDir, `pre_restore_${stamp}.json`);
         fs.writeFileSync(
           preRestoreFile,
-          JSON.stringify(this.exportBackup(existing), null, 2),
+          JSON.stringify(this.exportBackup(existing, { scope: 'database_only' }), null, 2),
           'utf-8',
         );
+      } catch (err) {
+        throw new StoragePersistenceError(
+          'STORAGE_WRITE_ERROR',
+          `Не удалось создать обязательную резервную копию перед восстановлением (${this.backupsDir}) — текущая база сохранена без изменений.`,
+          err,
+        );
       }
-    } catch {
-      // Do not fail restore if pre-restore backup cannot be written when DB is empty
     }
 
     const restored = structuredClone(envelope.data);

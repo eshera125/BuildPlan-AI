@@ -211,6 +211,7 @@ export interface EstimateVersion {
   reconciliation: EstimateReconciliation;
   diffFromParent: EstimateVersionDiff | null;
   roundingRemainder: string | null;
+  actualContractDelta?: string | null;
   createdAt: string;
   confirmedAt: string | null;
 }
@@ -261,6 +262,9 @@ export interface ResourcePoolRecord {
   defaultPieceRate: string | null;
   availabilityStart: string | null;
   availabilityEnd: string | null;
+  /** Optional explicit staff retention/mobilization period independent of operation start/finish dates */
+  retentionStart?: string | null;
+  retentionEnd?: string | null;
   applicableWorkTypeIds: string[];
   notes: string;
 }
@@ -343,6 +347,8 @@ export interface ScenarioOperation {
   frontId: string | null;
   unit: string;
   volume: string;
+  /** True when source estimate line(s) had unknown quantity (null) or missing cached Excel formula — never treated as confirmed 0 */
+  volumeUnknown?: boolean;
   allocations: LineAllocation[];
   normPerShift: string | null;
   normSource: DataSourceStatus;
@@ -394,6 +400,9 @@ export interface ScenarioRecord {
   vatRatePct?: string;
   fixedOverhead: string;
   monthlyOverhead: string;
+  /** Optional explicit overhead accrual period independent of operation start/finish dates */
+  overheadStartDate?: string | null;
+  overheadEndDate?: string | null;
   otherDirectCost: string;
   reservePct: string;
   targetMarginPct: string;
@@ -650,6 +659,8 @@ export interface ScenarioVariantCandidate {
   profit: string | null;
   marginPct: string | null;
   meetsTarget: boolean;
+  /** Separates confirmed feasible variants from preliminary (incomplete data) and infeasible ones */
+  feasibilityStatus?: 'confirmed' | 'preliminary' | 'infeasible';
   reason: string;
 }
 
@@ -657,6 +668,8 @@ export interface ScenarioExploreResponse {
   mode: ScenarioMode;
   exploredCount: number;
   feasibleCount: number;
+  confirmedFeasibleCount?: number;
+  preliminaryFeasibleCount?: number;
   bestCandidate: ScenarioVariantCandidate | null;
   candidates: ScenarioVariantCandidate[];
   disclaimer: string;
@@ -671,7 +684,7 @@ export interface PriceAdjustmentRequest {
   mode: 'target_delta' | 'percent';
   /** Positive or negative RUB delta when mode === 'target_delta', or pct when mode === 'percent' */
   value: string;
-  targetField: 'work' | 'material' | 'combined';
+  targetField: 'work' | 'material' | 'combined' | 'work_and_material';
 }
 
 // --- P5 Export ---
@@ -754,7 +767,7 @@ export interface AiGroupingSuggestion {
 }
 
 export interface AiClassificationResponse {
-  usedProvider: 'local_catalog' | 'openrouter';
+  usedProvider: 'local_catalog' | 'openrouter' | 'hybrid';
   model: string | null;
   batchesProcessed?: number;
   items: AiClassificationItem[];

@@ -143,5 +143,53 @@ Commit (если создан): не создан локально (синхро
 - Пользователю на приёмку P7 на копиях реальных смет в Preview и локально на Windows.
 ```
 
+### 2026-12-17 — P7.1 Final MVP Corrections (устранение остаточных дефектов перед приёмкой MVP)
+
+```
+Дата / ветка / агент: 2026-12-17 / main / AI Studio Build (P7.1 Final MVP Corrections)
+Фаза и задача: P7.1 — устранение остаточных дефектов по итогам независимого ревью GitHub перед практической приёмкой MVP
+Что сделано:
+- Регрессионные тесты (test-first): создан `tests/p7_1_corrections.test.ts` (13 тестов), воспроизводивших все дефекты до исправлений и подтвердивших исправления после.
+- Финансовая корректность и подбор вариантов:
+  - `exploreScenarioVariants` принимает и пробрасывает связанную `EstimateVersion` в `calculateMvpScenario`; варианты разделены на `confirmed` / `preliminary` / `infeasible` (`confirmedFeasibleCount`, `preliminaryFeasibleCount`), неполные или несверенные расчёты не признаются подтверждённо допустимыми.
+  - `createAdjustedEstimateVersion` адаптирован к `estimateFinance.ts`: запрещена корректировка контрольной колонки `combined` при наличии раздельных работ/материалов, поддержан режим пропорциональной корректировки `work_and_material`, зависимый итог «Всего» пересчитывается синхронно, проверяется совпадение фактической дельты договора `actualContractDelta` с запрошенным изменением.
+  - Неизвестные объёмы (`volumeUnknown`), отсутствующие кэши формул Excel (`missingCachedValue`), расхождения сумм (`mismatchWarning`) и неизвестные договорные суммы не приводятся к подтверждённым нулям и блокируют присвоение расчёту статуса `complete`.
+- Автоматизация, ИИ и справочник:
+  - Кнопка «Сопоставить и рассчитать» переведена на гибридный режим (`mode: 'hybrid'`): сначала подтверждённый справочник, для неизвестных и неоднозначных позиций — OpenRouter при настроенном ключе и согласии пользователя; сохранены отдельные режимы «Локально (справочник)» и «Полный ИИ (OpenRouter)».
+  - В панели проверки классификации добавлено индивидуальное редактирование вида работ, нормы, состава бригады, сдельной ставки и лагов зависимостей с явными чекбоксами подтверждения; серверный `/catalog/learn-mappings` требует `confirmedByUser: true` (HTTP 422 иначе) и строгий разбор `Decimal`.
+  - В `operationGenerator.ts` удалён fallback `?? pools[0]` и усилена строгая проверка совместимости единиц измерения (`normalizeUnitKey`) и `source === 'confirmed'` для норм/ставок/пулов; в локальном матчинге OpenRouter-адаптера добавлена проверка совместимости единиц.
+- Персонал и накладные:
+  - В `mvpEngine.ts` и UI добавлены независимые периоды содержания персонала (`retentionStart` / `retentionEnd` для `permanent_staff` и `temporary_staff`), учёт ожидания постоянного штата до открытия фронта (`plannedStartDate` → `workStartDate`), и независимый период начисления временных накладных (`overheadStartDate` / `overheadEndDate`).
+- Хранилище, безопасность и Windows-запуск:
+  - Введён формат `buildplan-ai-backup-v2` с `scope=full` (БД + исходные файлы смет в base64 с SHA-256) и `scope=database_only`, с проверкой SHA-256 и ограничением пути при восстановлении.
+  - В `SqliteMvpStorage.importBackup` убрано подавление ошибок: сбой обязательного предвосстановительного бэкапа прерывает restore без изменения БД.
+  - В `validateOpenRouterBaseUrl` введён строгий allowlist HTTPS-хостов (`openrouter.ai`, `api.openrouter.ai` + опционально серверная переменная `OPENROUTER_ALLOWED_HOSTS`).
+  - Скрипт `npm start` переведён на кроссплатформенный `tsx server.ts --prod` (совместимо с Windows PowerShell/CMD), в `scripts/start.ps1` добавлен флаг `-Prod`.
+Изменённые модули:
+- src/shared/mvpContracts.ts
+- src/server/calculation/{estimateFinance.ts,operationGenerator.ts,mvpEngine.ts,scenarioSolver.ts}
+- src/server/ai/openRouterAdapter.ts
+- src/server/storage/{storageAdapter.ts,sqliteStorage.ts,memoryStorage.ts}
+- src/server/services/mvpStore.ts, src/server/api/mvpRouter.ts, src/server/app.ts, server.ts
+- package.json, scripts/start.ps1
+- src/api/mvpClient.ts, src/components/mvp/{EstimateTab.tsx,EconomicsScenariosTab.tsx,SettingsTab.tsx}
+- tests/{p7_1_corrections.test.ts,p7_hardening.test.ts}
+- docs/{DECISIONS.md,STATUS.md}
+Команды проверки и результаты:
+- npm test (Vitest): 5 файлов, 56 из 56 тестов пройдены (включая 13 новых регрессионных тестов P7.1 в tests/p7_1_corrections.test.ts).
+- npm run lint (tsc --noEmit && eslint .): пройдено без ошибок и предупреждений.
+- npm run build (vite build / compile_applet): сборка успешна.
+- HTTP smoke-проверка Preview (http://127.0.0.1:3000): GET / -> 200 HTML; GET /api/v1/health -> 200 OK (storageMode: sqlite, runtimeEnvironment: cloud_preview); GET /api/v1/mvp/bootstrap -> 200 OK; GET /api/v1/mvp/storage/backup?scope=full -> 200 OK (format: buildplan-ai-backup-v2, sha256: ok).
+Что не проверено / блокеры:
+- Запуск Windows PowerShell/CMD (`npm start`, `scripts/setup.ps1`, `scripts/start.ps1 -Prod`) и открытие XLSX/PDF в Microsoft Excel / Adobe Reader на физической ОС Windows.
+- Прогон E2E в реальном браузере Chromium (Playwright/Chromium не установлены в контейнере сборки).
+- Живой сетевой вызов к реальному API OpenRouter с пользовательским ключом (покрыто тестами с мок-транспортом и валидацией схем/allowlist).
+Решения и допущения (ссылка на ADR):
+- ADR-021 (завершающие исправления P7.1 перед практической приёмкой MVP).
+Следующий шаг / кому передано:
+- Синхронизация изменений в GitHub и практическая приёмка MVP пользователем.
+```
+
+
 
 

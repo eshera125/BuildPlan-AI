@@ -11,6 +11,7 @@ import type {
   OpenRouterPublicSettings,
   SheetPreview,
 } from '../../shared/mvpContracts.js';
+import { normalizeUnitKey } from '../calculation/estimateFinance.js';
 
 export interface OpenRouterRuntimeConfig {
   baseUrl: string;
@@ -141,13 +142,14 @@ export function matchLinesLocallyWithCatalog(
       continue;
     }
     const descLow = line.description.toLowerCase();
-    const normUnit = line.normalizedUnit.toLowerCase();
+    const normUnitKey = normalizeUnitKey(line.normalizedUnit || line.originalUnit);
 
-    let bestMatch: { wt: CatalogState['workTypes'][number]; score: number } | null = null;
+    let bestMatch: { wt: CatalogState['workTypes'][number]; score: number; unitMatches: boolean } | null = null;
     for (const wt of catalog.workTypes) {
       if (!wt.active) continue;
       let score = 0;
-      if (wt.baseUnit.toLowerCase() === normUnit) score += 2;
+      const unitMatches = normUnitKey.length > 0 && normalizeUnitKey(wt.baseUnit) === normUnitKey;
+      if (unitMatches) score += 2;
       if (wt.section.toLowerCase() === line.section.toLowerCase()) score += 1;
       for (const alias of [wt.label, ...wt.aliases]) {
         const aLow = alias.toLowerCase();
@@ -160,20 +162,40 @@ export function matchLinesLocallyWithCatalog(
         }
       }
       if (score >= 4 && (!bestMatch || score > bestMatch.score)) {
-        bestMatch = { wt, score };
+        bestMatch = { wt, score, unitMatches };
       }
     }
 
     if (bestMatch) {
       matchedCodes.add(bestMatch.wt.code);
+      // P7.1: Require strict unit compatibility before attaching a catalog norm or rate!
       const norm =
         catalog.norms.find(
-          (n) => n.workTypeId === bestMatch!.wt.id && n.source === 'confirmed',
-        ) ?? catalog.norms.find((n) => n.workTypeId === bestMatch!.wt.id);
-      const rate = catalog.rates.find(
-        (r) => r.targetId === bestMatch!.wt.id && r.rateType === 'piece_per_unit',
-      );
-      const isHigh = bestMatch.score >= 7 && Boolean(norm);
+          (n) =>
+            n.workTypeId === bestMatch!.wt.id &&
+            n.source === 'confirmed' &&
+            normalizeUnitKey(n.unit) === normUnitKey,
+        ) ??
+        catalog.norms.find(
+          (n) => n.workTypeId === bestMatch!.wt.id && normalizeUnitKey(n.unit) === normUnitKey,
+        ) ??
+        null;
+      const rate =
+        catalog.rates.find(
+          (r) =>
+            r.targetId === bestMatch!.wt.id &&
+            r.rateType === 'piece_per_unit' &&
+            r.source === 'confirmed' &&
+            normalizeUnitKey(r.unit) === normUnitKey,
+        ) ??
+        catalog.rates.find(
+          (r) =>
+            r.targetId === bestMatch!.wt.id &&
+            r.rateType === 'piece_per_unit' &&
+            normalizeUnitKey(r.unit) === normUnitKey,
+        ) ??
+        null;
+      const isHigh = bestMatch.score >= 7 && bestMatch.unitMatches && Boolean(norm && norm.source === 'confirmed');
 
       items.push({
         lineId: line.id,
@@ -188,8 +210,10 @@ export function matchLinesLocallyWithCatalog(
         proposedPieceRate: rate?.amount ?? null,
         proposedOperationLabel: bestMatch.wt.label,
         confirmationStatus: isHigh ? 'confirmed' : 'unconfirmed_proposal',
-        confidence: bestMatch.score >= 7 ? 'high' : 'medium',
-        rationale: `Сопоставлено по каталогу (${bestMatch.wt.code}, единица «${bestMatch.wt.baseUnit}»).`,
+        confidence: isHigh ? 'high' : bestMatch.unitMatches ? 'medium' : 'low',
+        rationale: bestMatch.unitMatches
+          ? `Сопоставлено по каталогу (${bestMatch.wt.code}, единица «${bestMatch.wt.baseUnit}»).`
+          : `Совпадение по тексту с «${bestMatch.wt.code}», но единица сметы «${line.normalizedUnit || line.originalUnit}» не совпадает с базовой «${bestMatch.wt.baseUnit}» — норма и расценка не применены автоматически.`,
         needsReview: !isHigh,
         source: 'catalog_rule',
       });
@@ -264,11 +288,38 @@ export function matchLinesLocallyWithCatalog(
   };
 }
 
-function assertSafeOutboundUrl(rawUrl: string): URL {
-  const parsedUrl = new URL(rawUrl);
-  if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
-    throw new Error('Недопустимый протокол адреса OpenRouter.');
+const DEFAULT_OPENROUTER_ALLOWED_HOSTS = new Set(['openrouter.ai', 'api.openrouter.ai']);
+
+function getAllowedOpenRouterHosts(): Set<string> {
+  const allowed = new Set(DEFAULT_OPENROUTER_ALLOWED_HOSTS);
+  const extraRaw = process.env.OPENROUTER_ALLOWED_HOSTS ?? '';
+  for (const part of extraRaw.split(',')) {
+    const clean = part.trim().toLowerCase();
+    if (clean) allowed.add(clean);
   }
+  return allowed;
+}
+
+/**
+ * Strictly validates that an OpenRouter endpoint URL uses HTTPS, is non-private, and belongs
+ * to the official OpenRouter host allowlist (or server-configured OPENROUTER_ALLOWED_HOSTS).
+ * Prevents API key exfiltration to arbitrary third-party endpoints.
+ */
+export function validateOpenRouterBaseUrl(rawUrl: string): URL {
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(rawUrl);
+  } catch {
+    throw new Error('Некорректный URL адреса OpenRouter.');
+  }
+
+  if (parsedUrl.protocol !== 'https:') {
+    throw new Error('Адрес OpenRouter должен использовать строго защищённый протокол HTTPS.');
+  }
+  if (parsedUrl.username || parsedUrl.password) {
+    throw new Error('Адрес OpenRouter не должен содержать встроенные учётные данные.');
+  }
+
   const hostname = parsedUrl.hostname.toLowerCase();
   const isPrivate172 = /^172\.(1[6-9]|2\d|3[0-1])\./.test(hostname);
   if (
@@ -288,7 +339,19 @@ function assertSafeOutboundUrl(rawUrl: string): URL {
   ) {
     throw new Error('Запрещён вызов локального/приватного адреса из адаптера OpenRouter.');
   }
+
+  const allowedHosts = getAllowedOpenRouterHosts();
+  if (!allowedHosts.has(hostname)) {
+    throw new Error(
+      `Домен «${hostname}» не входит в разрешённый список OpenRouter (${Array.from(allowedHosts).join(', ')}). Отправка серверного ключа API на сторонние домены запрещена.`,
+    );
+  }
+
   return parsedUrl;
+}
+
+function assertSafeOutboundUrl(rawUrl: string): URL {
+  return validateOpenRouterBaseUrl(rawUrl);
 }
 
 /**
@@ -425,8 +488,9 @@ export async function classifyLinesWithOpenRouter(
     throw new Error('Не указан идентификатор модели OpenRouter в настройках.');
   }
 
+  const validatedBase = validateOpenRouterBaseUrl(config.baseUrl);
   const transport = options?.transport ?? defaultOpenRouterTransport;
-  const endpoint = `${config.baseUrl.replace(/\/+$/, '')}/chat/completions`;
+  const endpoint = `${validatedBase.toString().replace(/\/+$/, '')}/chat/completions`;
   const timeoutMs = Math.max(5, Math.min(config.timeoutSeconds || 30, 120)) * 1000;
   const batchSize = Math.max(5, Math.min(options?.batchSize ?? 40, 100));
 
@@ -642,8 +706,9 @@ export async function suggestEstimateStructureWithOpenRouter(
     throw new Error('Не указан идентификатор модели OpenRouter в настройках.');
   }
 
+  const validatedBase = validateOpenRouterBaseUrl(config.baseUrl);
   const transport = options.transport ?? defaultOpenRouterTransport;
-  const endpoint = `${config.baseUrl.replace(/\/+$/, '')}/chat/completions`;
+  const endpoint = `${validatedBase.toString().replace(/\/+$/, '')}/chat/completions`;
   const timeoutMs = Math.max(5, Math.min(config.timeoutSeconds || 30, 120)) * 1000;
 
   // Send ONLY the first 15 sanitized rows (truncated cell text) — never the full file!
@@ -689,5 +754,96 @@ export async function suggestEstimateStructureWithOpenRouter(
     confidence: parsed.data.confidence,
     rationale: parsed.data.rationale,
     warnings: ['Предложение OpenRouter по структуре колонок требует подтверждения пользователем.'],
+  };
+}
+
+/**
+ * P7.1 Hybrid Classification:
+ * 1. Matches all lines locally against confirmed catalog rules first.
+ * 2. Keeps high-confidence confirmed catalog matches untouched.
+ * 3. Sends ONLY unknown or ambiguous (needsReview) lines to OpenRouter when API key & user consent are configured.
+ * 4. Clearly marks OpenRouter proposals as `confirmationStatus: 'unconfirmed_proposal'`.
+ */
+export async function classifyLinesHybrid(
+  lines: EstimateLine[],
+  catalog: CatalogState,
+  config: OpenRouterRuntimeConfig,
+  options?: {
+    apiKeyOverride?: string;
+    transport?: OpenRouterTransport;
+    batchSize?: number;
+  },
+): Promise<AiClassificationResponse> {
+  const local = matchLinesLocallyWithCatalog(lines, catalog);
+  const confirmedItems = local.items.filter(
+    (item) => item.confirmationStatus === 'confirmed' && !item.needsReview,
+  );
+  const confirmedIds = new Set(confirmedItems.map((i) => i.lineId));
+
+  const ambiguousLines = lines.filter(
+    (l) =>
+      l.rowType !== 'section' &&
+      l.rowType !== 'subtotal' &&
+      l.rowType !== 'note' &&
+      l.rowType !== 'ignored' &&
+      !confirmedIds.has(l.id),
+  );
+
+  const apiKey = (options?.apiKeyOverride ?? process.env.OPENROUTER_API_KEY ?? '').trim();
+  const canUseOpenRouter = Boolean(apiKey && config.consentGiven && config.model.trim());
+
+  if (ambiguousLines.length === 0 || !canUseOpenRouter) {
+    const extraWarnings = [...local.warnings];
+    if (ambiguousLines.length > 0 && !canUseOpenRouter) {
+      extraWarnings.push(
+        `Локальный справочник не распознал однозначно ${ambiguousLines.length} поз. Подключите ключ OpenRouter и согласие в настройках для гибридного ИИ-анализа неизвестных строк или проверьте их вручную.`,
+      );
+    }
+    return {
+      ...local,
+      warnings: extraWarnings,
+    };
+  }
+
+  const aiResult = await classifyLinesWithOpenRouter(ambiguousLines, catalog, config, options);
+  const aiItemById = new Map(aiResult.items.map((i) => [i.lineId, i]));
+
+  const mergedItems: AiClassificationItem[] = local.items.map((localItem) => {
+    if (confirmedIds.has(localItem.lineId)) {
+      return localItem;
+    }
+    return aiItemById.get(localItem.lineId) ?? localItem;
+  });
+
+  const mergedDeps: AiDependencySuggestion[] = [...(local.dependencySuggestions ?? [])];
+  const seenDepKeys = new Set(
+    mergedDeps.map((d) => `${d.predecessorWorkTypeCode}->${d.successorWorkTypeCode}`),
+  );
+  for (const dep of aiResult.dependencySuggestions ?? []) {
+    const key = `${dep.predecessorWorkTypeCode}->${dep.successorWorkTypeCode}`;
+    if (!seenDepKeys.has(key)) {
+      seenDepKeys.add(key);
+      mergedDeps.push(dep);
+    }
+  }
+
+  const mergedGroups: AiGroupingSuggestion[] = [
+    ...(local.groupingSuggestions ?? []),
+    ...(aiResult.groupingSuggestions ?? []),
+  ];
+
+  return {
+    usedProvider: 'hybrid',
+    model: aiResult.model,
+    batchesProcessed: (local.batchesProcessed ?? 1) + (aiResult.batchesProcessed ?? 0),
+    items: mergedItems,
+    dependencySuggestions: mergedDeps,
+    groupingSuggestions: mergedGroups,
+    unmatchedLineIds: aiResult.unmatchedLineIds,
+    warnings: [
+      ...local.warnings,
+      `Гибридный режим: ${confirmedItems.length} поз. подтверждены по справочнику, ${ambiguousLines.length} неизвестных/неоднозначных поз. отправлены в OpenRouter (требуют подтверждения перед записью в справочник).`,
+      ...aiResult.warnings,
+    ],
   };
 }

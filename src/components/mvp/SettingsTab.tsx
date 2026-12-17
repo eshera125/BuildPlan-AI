@@ -62,14 +62,18 @@ export function SettingsTab({
     }
   };
 
-  const handleDownloadBackup = async () => {
+  const handleDownloadBackup = async (scope: 'full' | 'database_only') => {
     setBackupBusy(true);
     setError(null);
     setNotice(null);
     try {
-      const { blob, fileName } = await downloadStorageBackup();
+      const { blob, fileName } = await downloadStorageBackup(scope);
       triggerBlobDownload(blob, fileName);
-      setNotice(`Резервная копия «${fileName}» выгружена с контрольной суммой SHA-256.`);
+      setNotice(
+        scope === 'full'
+          ? `Полный архив (БД + исходные сметы) «${fileName}» выгружен с контрольными суммами SHA-256.`
+          : `Резервная копия только базы данных «${fileName}» выгружена с контрольной суммой SHA-256.`,
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Ошибка выгрузки резервной копии.');
     } finally {
@@ -86,8 +90,10 @@ export function SettingsTab({
       const parsed = JSON.parse(text) as unknown;
       const res = await restoreStorageBackup(parsed);
       await onStorageRestored();
+      const filesSuffix =
+        res.restoredFilesCount !== undefined ? `, исходных файлов смет: ${res.restoredFilesCount}` : '';
       setNotice(
-        `База восстановлена из копии: объектов ${res.projectsCount}, версий смет ${res.estimateVersionsCount}, сценариев ${res.scenariosCount}, базовых планов ${res.baselinesCount}.`,
+        `Восстановление завершено: объектов ${res.projectsCount}, версий смет ${res.estimateVersionsCount}, сценариев ${res.scenariosCount}, базовых планов ${res.baselinesCount}${filesSuffix}.`,
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Не удалось восстановить резервную копию.');
@@ -157,6 +163,9 @@ export function SettingsTab({
               onChange={(e) => setBaseUrl(e.target.value)}
               className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
             />
+            <p className="mt-1 text-[11px] text-slate-500">
+              Для защиты API-ключа разрешён только HTTPS на официальных доменах OpenRouter (openrouter.ai, api.openrouter.ai).
+            </p>
           </div>
 
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
@@ -251,11 +260,20 @@ export function SettingsTab({
               <button
                 type="button"
                 disabled={backupBusy}
-                onClick={() => void handleDownloadBackup()}
+                onClick={() => void handleDownloadBackup('full')}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3 py-1.5 font-semibold text-white hover:bg-blue-800 disabled:opacity-50"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Полный архив (БД + сметы)
+              </button>
+              <button
+                type="button"
+                disabled={backupBusy}
+                onClick={() => void handleDownloadBackup('database_only')}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50"
               >
                 <Download className="h-3.5 w-3.5" />
-                Скачать резервную копию
+                Только БД (JSON)
               </button>
               <input
                 ref={restoreInputRef}
