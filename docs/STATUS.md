@@ -239,6 +239,39 @@ Commit (если создан): не создан локально (синхро
 - Пользователю: синхронизировать изменения в GitHub, запустить workflow «Build Windows Portable Distribution» (Actions → Run workflow или тег `v*`) и проверить собранный `BuildPlan-AI-Windows-x64-Portable.zip` на Windows.
 ```
 
+---
+
+### 2026-12-17 — P7.2 Windows CI Cross-Platform Lockfile & Audit Fix (после Run ID 50129682502)
+
+```text
+Дата / ветка / агент: 2026-12-17 / main / AI Studio Build
+Фаза и задача: Исправление падения первой Windows-сборки GitHub Actions (Run ID 50129682502: Cannot find module @rollup/rollup-win32-x64-msvc из-за npm/cli#4828), усиление Windows CI и разбор npm audit без --force
+Что сделано:
+- Кроссплатформенный `package-lock.json`: перегенерирован в полностью чистом каталоге без `node_modules` (`npm install --package-lock-only`), подтверждено наличие всех 8 платформенных optionalDependencies для Linux x64 и Windows x64 (`@rollup/rollup-win32-x64-msvc`, `@esbuild/win32-x64`, `@tailwindcss/oxide-win32-x64-msvc`, `lightningcss-win32-x64-msvc` и их Linux-аналогов).
+- Pre-flight проверка нативных зависимостей (`scripts/verify-platform-deps.mjs`): проверяет полноту lock-файла (Linux + Windows x64) и физическое наличие нативных бинарников Rollup, esbuild, Tailwind Oxide и Lightning CSS для текущей ОС после строгого `npm ci`.
+- Обновлён `.github/workflows/windows-build.yml`: добавлен автоматический запуск на `push` в `main` (сохранены `workflow_dispatch` и теги `v*`), добавлен `concurrency` с отменой устаревших сборок ветки, строгий `npm ci` без fallback, проверки версий PowerShell/Node 22.14.0 (`node:sqlite`)/.NET 10, `scripts/verify-platform-deps.mjs`, без отключения тестов и без `continue-on-error`.
+- Усилен `scripts/build-portable-windows.ps1`: совместимость с Windows PowerShell 5.1 и `pwsh` 7 (безопасная проверка `$_.Exception.Response` под `Set-StrictMode -Version Latest`, асинхронное чтение stdout/stderr при smoke-тесте без риска блокировки буфера, строгий `npm ci --omit=dev --ignore-scripts`, проверка `node:sqlite` у скопированного `runtime\node\node.exe`, удаление лишнего `package-lock.json` из упакованного `app/`).
+- Разбор `npm audit` (без `npm audit fix --force`, без изменения функциональности):
+  - Безопасные SemVer-совместимые обновления: `express` `4.21.2 → 4.22.3` (закрыты все 4 production-уязвимости `express`/`body-parser`/`path-to-regexp`/`qs`), `vite` `6.1.1 → 6.4.6`, `vitest` `3.0.6 → 3.2.7`, `eslint` / `@eslint/js` `9.20.0 → 9.39.5`, `typescript-eslint` `8.24.0 → 8.76.0`; `@types/multer` и `@types/pdfkit` перенесены в `devDependencies`.
+  - Итог аудита снижен с 28 (3 critical, 7 high) до 13 (2 critical dev-only, 4 high):
+    - Production (`npm audit --omit=dev`): 0 critical, 3 high, 6 moderate (9 всего; осталось только `exceljs@4.4.0` → транзитивные `archiver`/`unzipper`/`glob`/`uuid`, где audit предлагает разрушительный даунгрейд до `exceljs@1.7.0`, при том что BuildPlan AI использует `exceljs` только в памяти через буфер без распаковки на диск; и `zod@3.24.2`, где фикс требует мажорного breaking-перехода на `zod@4.x`).
+    - Dev-only (не попадают в портативный Windows-архив из-за `npm ci --omit=dev`): 2 critical + 1 high + 1 moderate (`vitest@3.2.7` → `tinypool`/`@vitest/mocker` и `tar`, требуют мажорного перехода на `vitest@5.x`).
+Изменённые модули:
+- package.json, package-lock.json
+- scripts/verify-platform-deps.mjs, scripts/build-portable-windows.ps1
+- .github/workflows/windows-build.yml
+- tests/p7_2_distribution.test.ts, docs/WINDOWS_INSTALL.md, docs/STATUS.md
+Команды проверки и результаты (Linux-контейнер):
+- npm ci && node scripts/verify-platform-deps.mjs: OK (8/8 записей lockfile + 4/4 Linux x64 бинарника).
+- npm run build:prod && npm test && npm run lint: пройдено (6 файлов, 64/64 тестов).
+- Google AI Studio Preview (http://127.0.0.1:3000): GET /, /api/v1/health, /api/v1/mvp/bootstrap -> 200 OK.
+Что НЕ проверено (критерий завершения НЕ закрыт до прогона в GitHub Actions):
+- Повторный прогон `.github/workflows/windows-build.yml` на `windows-latest` в GitHub Actions (установка Windows x64 нативных бинарников, `dotnet test`, компиляция `BuildPlan.exe`, smoke-тест на Windows, публикация `BuildPlan-AI-Windows-x64-Portable.zip`).
+Следующий шаг / кому передано:
+- Пользователю: запушить изменения в `main` — workflow запустится автоматически; задача считается завершённой только после зелёного прогона GitHub Actions и скачивания/проверки `BuildPlan-AI-Windows-x64-Portable.zip`.
+```
+
+
 
 
 

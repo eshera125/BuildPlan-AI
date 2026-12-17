@@ -8,15 +8,17 @@
 
 ### Вариант A — Сборка через GitHub Actions (рекомендуется)
 
-В репозитории настроен workflow `.github/workflows/windows-build.yml`, который на чистой среде `windows-latest`:
-1. Проверяет код (`npm ci`, `npm run lint`, `npm test`, `dotnet test`).
-2. Собирает production-фронтенд (`dist/`) и скомпилированный сервер (`dist-server/`).
-3. Публикует автономный `BuildPlan.exe` (`.NET 10`, WinForms, `win-x64`, self-contained, без консольного окна).
-4. Упаковывает комплектный Node.js `22.14.0` (с проверкой встроенного `node:sqlite`), production-зависимости (`npm ci --omit=dev`), `dist/`, `dist-server/` и `BuildPlan.exe` в `BuildPlan-AI-Windows-x64-Portable.zip`.
-5. Выполняет smoke-тест из папки с пробелами и кириллицей, проверяет отсутствие пользовательских данных и `.env` в архиве и формирует контрольную сумму `.sha256`.
+В репозитории настроен workflow `.github/workflows/windows-build.yml`, который автоматически запускается при каждом `push` в `main`, по тегам `v*` и вручную (`workflow_dispatch`, с отменой устаревших сборок через `concurrency`) на чистой среде `windows-latest`:
+1. Проверяет версии PowerShell, Node.js `22.14.0` (`node:sqlite`), .NET 10 SDK и наличие Windows x64 нативных зависимостей (Rollup, esbuild, Tailwind CSS Oxide, Lightning CSS) через `scripts/verify-platform-deps.mjs` после строгого `npm ci`.
+2. Выполняет все проверки без пропусков (`npm run lint`, `npm test`, `dotnet test`).
+3. Собирает production-фронтенд (`dist/`) и скомпилированный сервер (`dist-server/`).
+4. Публикует автономный `BuildPlan.exe` (`.NET 10`, WinForms, `win-x64`, self-contained, без консольного окна).
+5. Упаковывает комплектный Node.js `22.14.0` (с проверкой встроенного `node:sqlite`), production-зависимости (`npm ci --omit=dev`), `dist/`, `dist-server/` и `BuildPlan.exe` в `BuildPlan-AI-Windows-x64-Portable.zip`.
+6. Выполняет smoke-тест из папки с пробелами и кириллицей, проверяет отсутствие пользовательских данных и `.env` в архиве и формирует контрольную сумму `.sha256`.
 
 **Запуск сборки:**
-- Вручную: откройте репозиторий в GitHub → вкладка **Actions** → **Build Windows Portable Distribution** → **Run workflow**. После завершения скачайте артефакт `BuildPlan-AI-Windows-x64-Portable`.
+- Автоматически при каждом `push` в ветку `main` — артефакт `BuildPlan-AI-Windows-x64-Portable` доступен во вкладке **Actions** → последний успешный прогон.
+- Вручную: откройте репозиторий в GitHub → вкладка **Actions** → **Build Windows Portable Distribution** → **Run workflow**.
 - По релизному тегу: создайте тег вида `v1.0.0` (`git tag v1.0.0 && git push origin v1.0.0`) — архив `BuildPlan-AI-Windows-x64-Portable.zip` и файл `BuildPlan-AI-Windows-x64-Portable.zip.sha256` автоматически прикрепятся к GitHub Release.
 
 ### Вариант B — Локальная сборка на Windows x64

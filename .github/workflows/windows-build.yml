@@ -3,8 +3,14 @@ name: Build Windows Portable Distribution
 on:
   workflow_dispatch:
   push:
+    branches:
+      - main
     tags:
       - 'v*'
+
+concurrency:
+  group: windows-portable-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 permissions:
   contents: write
@@ -26,38 +32,72 @@ jobs:
           node-version: ${{ env.PINNED_NODE_VERSION }}
           cache: 'npm'
 
-      - name: Verify Node.js version and built-in node:sqlite
+      - name: Verify PowerShell, Node.js 22 runtime, and built-in node:sqlite
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          Write-Host "PowerShell version: $($PSVersionTable.PSVersion)"
           $ver = (node -v).Trim()
-          Write-Host "Node version: $ver"
+          $npmVer = (npm -v).Trim()
+          Write-Host "Node version: $ver (npm $npmVer)"
           if ($ver -ne "v$env:PINNED_NODE_VERSION") {
             throw "Expected Node.js v$env:PINNED_NODE_VERSION, got $ver"
           }
-          node -e "import('node:sqlite').then((m) => { if (!m.DatabaseSync) process.exit(1); console.log('node:sqlite OK'); })"
+          node --no-warnings -e "import('node:sqlite').then((m) => { if (!m.DatabaseSync) process.exit(1); console.log('node:sqlite OK'); })"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Node.js runtime failed node:sqlite verification."
+          }
 
       - name: Setup .NET 10 SDK (for BuildPlan.exe launcher)
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
 
-      - name: Install npm dependencies reproducibly
+      - name: Verify .NET SDK version
         shell: pwsh
         run: |
-          if (Test-Path package-lock.json) {
-            npm ci
-          } else {
-            npm install
+          $dotnetVer = (dotnet --version).Trim()
+          Write-Host ".NET SDK version: $dotnetVer"
+          if (-not $dotnetVer.StartsWith('10.')) {
+            throw "Expected .NET 10 SDK, got $dotnetVer"
+          }
+
+      - name: Install npm dependencies reproducibly (npm ci)
+        shell: pwsh
+        run: |
+          if (-not (Test-Path package-lock.json)) {
+            throw "package-lock.json is required for reproducible npm ci builds."
+          }
+          npm ci --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) {
+            throw "npm ci failed."
+          }
+
+      - name: Verify Windows x64 native platform dependencies (Rollup, esbuild, Tailwind Oxide, Lightning CSS)
+        shell: pwsh
+        run: |
+          node scripts/verify-platform-deps.mjs
+          if ($LASTEXITCODE -ne 0) {
+            throw "Windows x64 native platform dependency pre-flight check failed."
           }
 
       - name: Typecheck & Lint (TypeScript + ESLint)
-        run: npm run lint
+        shell: pwsh
+        run: |
+          npm run lint
+          if ($LASTEXITCODE -ne 0) { throw "npm run lint failed." }
 
       - name: Run Node/Vitest automated test suite
-        run: npm test
+        shell: pwsh
+        run: |
+          npm test
+          if ($LASTEXITCODE -ne 0) { throw "npm test failed." }
 
       - name: Run C#/.NET 10 Windows Launcher unit tests
-        run: dotnet test launcher/BuildPlan.Launcher.Tests/BuildPlan.Launcher.Tests.csproj -c Release
+        shell: pwsh
+        run: |
+          dotnet test launcher/BuildPlan.Launcher.Tests/BuildPlan.Launcher.Tests.csproj -c Release
+          if ($LASTEXITCODE -ne 0) { throw "dotnet test failed." }
 
       - name: Build, smoke-test (Cyrillic + spaces), and package Windows x64 Portable ZIP
         shell: pwsh

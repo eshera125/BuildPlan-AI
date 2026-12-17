@@ -30,12 +30,13 @@ try {
     $nodeCmd = Get-Command node -ErrorAction Stop
     $nodeExeSource = $nodeCmd.Source
     $actualNodeVer = (& $nodeExeSource -v).Trim()
+    Write-Host "PowerShell version: $($PSVersionTable.PSVersion)"
     Write-Host "Found node: $nodeExeSource ($actualNodeVer)"
 
     if ($ExpectedNodeVersion -and ($actualNodeVer -ne "v$ExpectedNodeVersion")) {
         throw "Node.js version mismatch: expected v$ExpectedNodeVersion, got $actualNodeVer."
     }
-    & $nodeExeSource -e "import('node:sqlite').then((m) => { if (!m.DatabaseSync) process.exit(1); console.log('node:sqlite verified'); })"
+    & $nodeExeSource --no-warnings -e "import('node:sqlite').then((m) => { if (!m.DatabaseSync) process.exit(1); console.log('node:sqlite verified'); })"
     if ($LASTEXITCODE -ne 0) {
         throw "Bundled Node.js runtime does not support node:sqlite."
     }
@@ -93,22 +94,27 @@ try {
     Copy-Item (Join-Path $RepoRoot "dist-server") (Join-Path $stageAppDir "dist-server") -Recurse -Force
     Copy-Item (Join-Path $RepoRoot "package.json") (Join-Path $stageAppDir "package.json") -Force
     Copy-Item (Join-Path $RepoRoot ".env.example") (Join-Path $stageAppDir ".env.example") -Force
-    if (Test-Path (Join-Path $RepoRoot "package-lock.json")) {
-        Copy-Item (Join-Path $RepoRoot "package-lock.json") (Join-Path $stageAppDir "package-lock.json") -Force
+    if (-not (Test-Path (Join-Path $RepoRoot "package-lock.json"))) {
+        throw "package-lock.json is required for reproducible portable builds."
+    }
+    Copy-Item (Join-Path $RepoRoot "package-lock.json") (Join-Path $stageAppDir "package-lock.json") -Force
+
+    # Verify copied bundled Node.js runtime directly from staged location
+    $stagedNodeExe = Join-Path $stageRuntimeNode "node.exe"
+    & $stagedNodeExe --no-warnings -e "import('node:sqlite').then((m) => { if (!m.DatabaseSync) process.exit(1); })"
+    if ($LASTEXITCODE -ne 0) {
+        throw "Staged runtime\node\node.exe failed node:sqlite verification."
     }
 
     # Install ONLY production runtime dependencies inside stage/app (zero vite/tsx/vitest/eslint/typescript)
     Push-Location $stageAppDir
     try {
-        if (Test-Path "package-lock.json") {
-            npm ci --omit=dev --ignore-scripts
-        } else {
-            npm install --omit=dev --ignore-scripts
-        }
-        if ($LASTEXITCODE -ne 0) { throw "Failed to install production runtime dependencies." }
+        npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+        if ($LASTEXITCODE -ne 0) { throw "Failed to install production runtime dependencies via npm ci --omit=dev." }
     } finally {
         Pop-Location
     }
+    Remove-Item (Join-Path $stageAppDir "package-lock.json") -Force -ErrorAction SilentlyContinue
 
     # Write concise Russian quick-start guide into bundle root
     $readmeWin = @"
@@ -195,14 +201,30 @@ BuildPlan AI — Портативная версия для Windows (x64)
         $psi.Environment["APP_LOGS_DIR"] = $smokeLogsDir
         $psi.Environment["APP_INSTANCE_TOKEN"] = $instanceToken
 
-        $proc = [System.Diagnostics.Process]::Start($psi)
+        $proc = New-Object System.Diagnostics.Process
+        $proc.StartInfo = $psi
+        $stderrBuilder = New-Object System.Text.StringBuilder
+        $stdoutBuilder = New-Object System.Text.StringBuilder
+        $stderrHandler = [System.Diagnostics.DataReceivedEventHandler]{
+            param($s, $e)
+            if ($null -ne $e.Data) { [void]$stderrBuilder.AppendLine($e.Data) }
+        }
+        $stdoutHandler = [System.Diagnostics.DataReceivedEventHandler]{
+            param($s, $e)
+            if ($null -ne $e.Data) { [void]$stdoutBuilder.AppendLine($e.Data) }
+        }
+        $proc.add_ErrorDataReceived($stderrHandler)
+        $proc.add_OutputDataReceived($stdoutHandler)
+        [void]$proc.Start()
+        $proc.BeginOutputReadLine()
+        $proc.BeginErrorReadLine()
         try {
             $healthy = $false
             for ($i = 0; $i -lt 40; $i++) {
                 Start-Sleep -Milliseconds 300
                 if ($proc.HasExited) {
-                    $stderr = $proc.StandardError.ReadToEnd()
-                    throw "Smoke test server exited prematurely (code $($proc.ExitCode)): $stderr"
+                    $proc.WaitForExit()
+                    throw "Smoke test server exited prematurely (code $($proc.ExitCode)): $($stderrBuilder.ToString())"
                 }
                 try {
                     $health = Invoke-RestMethod -Uri "http://127.0.0.1:$smokePort/api/v1/health" -TimeoutSec 2
@@ -215,7 +237,7 @@ BuildPlan AI — Портативная версия для Windows (x64)
                 }
             }
             if (-not $healthy) {
-                throw "Smoke test server did not become healthy on 127.0.0.1:$smokePort."
+                throw "Smoke test server did not become healthy on 127.0.0.1:$smokePort. Stderr: $($stderrBuilder.ToString())"
             }
 
             # Verify client HTML is served
@@ -226,13 +248,16 @@ BuildPlan AI — Портативная версия для Windows (x64)
             $sqliteFile = Join-Path $smokeDataDir "buildplan.sqlite"
             if (-not (Test-Path $sqliteFile)) { throw "SQLite database not created at $sqliteFile." }
 
-            # Verify cross-origin request from foreign website is blocked with HTTP 403
+            # Verify cross-origin request from foreign website is blocked with HTTP 403 (PS 5.1 & pwsh 7 safe)
             $blockedForeign = $false
             try {
                 Invoke-WebRequest -Uri "http://127.0.0.1:$smokePort/api/v1/mvp/bootstrap" -Headers @{ Origin = "https://evil.example" } -UseBasicParsing -TimeoutSec 3 | Out-Null
             } catch {
-                if ($_.Exception.Response -and ([int]$_.Exception.Response.StatusCode -eq 403)) {
-                    $blockedForeign = $true
+                $ex = $_.Exception
+                if ($null -ne $ex -and $null -ne $ex.PSObject.Properties['Response'] -and $null -ne $ex.Response) {
+                    if ([int]$ex.Response.StatusCode -eq 403) {
+                        $blockedForeign = $true
+                    }
                 }
             }
             if (-not $blockedForeign) {

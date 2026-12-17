@@ -371,11 +371,40 @@ describe('P7.2 — Windows Launcher & GitHub Actions Distribution Manifests', ()
 
     const workflow = fs.readFileSync(path.join(root, '.github/workflows/windows-build.yml'), 'utf-8');
     expect(workflow).toContain('workflow_dispatch:');
+    expect(workflow).toContain('- main');
     expect(workflow).toContain("'v*'");
+    expect(workflow).toContain('concurrency:');
+    expect(workflow).toContain('cancel-in-progress:');
     expect(workflow).toContain('windows-latest');
     expect(workflow).toContain('node:sqlite');
+    expect(workflow).toContain('npm ci');
+    expect(workflow).toContain('scripts/verify-platform-deps.mjs');
     expect(workflow).toContain('BuildPlan-AI-Windows-x64-Portable.zip');
     expect(workflow).toContain('actions/upload-artifact@v4');
+    expect(workflow).not.toContain('continue-on-error');
+
+    const verifier = fs.readFileSync(path.join(root, 'scripts/verify-platform-deps.mjs'), 'utf-8');
+    expect(verifier).toContain('@rollup/rollup-win32-x64-msvc');
+    expect(verifier).toContain('@esbuild/win32-x64');
+    expect(verifier).toContain('@tailwindcss/oxide-win32-x64-msvc');
+    expect(verifier).toContain('lightningcss-win32-x64-msvc');
+
+    const lock = JSON.parse(fs.readFileSync(path.join(root, 'package-lock.json'), 'utf-8')) as {
+      packages?: Record<string, unknown>;
+    };
+    const lockPkgs = Object.keys(lock.packages ?? {});
+    for (const requiredPlatformPkg of [
+      'node_modules/@rollup/rollup-win32-x64-msvc',
+      'node_modules/@rollup/rollup-linux-x64-gnu',
+      'node_modules/@esbuild/win32-x64',
+      'node_modules/@esbuild/linux-x64',
+      'node_modules/@tailwindcss/oxide-win32-x64-msvc',
+      'node_modules/@tailwindcss/oxide-linux-x64-gnu',
+      'node_modules/lightningcss-win32-x64-msvc',
+      'node_modules/lightningcss-linux-x64-gnu',
+    ]) {
+      expect(lockPkgs).toContain(requiredPlatformPkg);
+    }
 
     const packager = fs.readFileSync(path.join(root, 'scripts/build-portable-windows.ps1'), 'utf-8');
     expect(packager).toContain('--self-contained true');
