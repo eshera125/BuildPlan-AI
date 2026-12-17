@@ -53,13 +53,18 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      - name: Verify .NET SDK version
+      - name: Verify .NET 10 SDK selection via global.json
         shell: pwsh
         run: |
+          if (-not (Test-Path global.json)) {
+            throw "global.json is missing at repository root."
+          }
+          Write-Host "Installed .NET SDKs:"
+          dotnet --list-sdks
           $dotnetVer = (dotnet --version).Trim()
-          Write-Host ".NET SDK version: $dotnetVer"
-          if (-not $dotnetVer.StartsWith('10.')) {
-            throw "Expected .NET 10 SDK, got $dotnetVer"
+          Write-Host "Selected .NET SDK version: $dotnetVer"
+          if (-not $dotnetVer.StartsWith('10.0.')) {
+            throw "Expected .NET 10.0.x SDK (pinned by global.json), got $dotnetVer"
           }
 
       - name: Install npm dependencies reproducibly (npm ci)

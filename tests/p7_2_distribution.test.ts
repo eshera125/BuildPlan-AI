@@ -357,11 +357,24 @@ describe('P7.2 Section 8 — Strict Full Backup, Atomic DB+File Rollback & Large
 describe('P7.2 — Windows Launcher & GitHub Actions Distribution Manifests', () => {
   it('contains valid C#/.NET 10 WinForms launcher project, icon, packager, and GitHub Actions workflow', () => {
     const root = path.resolve(process.cwd());
+    const globalJson = JSON.parse(fs.readFileSync(path.join(root, 'global.json'), 'utf-8')) as {
+      sdk?: { version?: string; rollForward?: string; allowPrerelease?: boolean };
+    };
+    expect(globalJson.sdk?.version).toBe('10.0.100');
+    expect(globalJson.sdk?.rollForward).toBe('latestFeature');
+    expect(globalJson.sdk?.allowPrerelease).toBe(false);
+
     const csproj = fs.readFileSync(path.join(root, 'launcher/BuildPlan.Launcher.csproj'), 'utf-8');
     expect(csproj).toContain('<TargetFramework>net10.0-windows</TargetFramework>');
     expect(csproj).toContain('<OutputType>WinExe</OutputType>');
     expect(csproj).toContain('<UseWindowsForms>true</UseWindowsForms>');
     expect(csproj).toContain('<AssemblyName>BuildPlan</AssemblyName>');
+
+    const testCsproj = fs.readFileSync(
+      path.join(root, 'launcher/BuildPlan.Launcher.Tests/BuildPlan.Launcher.Tests.csproj'),
+      'utf-8',
+    );
+    expect(testCsproj).toContain('<TargetFramework>net10.0-windows</TargetFramework>');
 
     const ico = fs.readFileSync(path.join(root, 'launcher/Assets/buildplan.ico'));
     // Valid ICO magic header: 00 00 01 00

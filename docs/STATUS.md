@@ -271,6 +271,24 @@ Commit (если создан): не создан локально (синхро
 - Пользователю: запушить изменения в `main` — workflow запустится автоматически; задача считается завершённой только после зелёного прогона GitHub Actions и скачивания/проверки `BuildPlan-AI-Windows-x64-Portable.zip`.
 ```
 
+---
+
+### 2026-12-17 — P7.2 Pin .NET 10 SDK via `global.json` (после Run ID 50133889632)
+
+```text
+Дата / ветка / агент: 2026-12-17 / main / AI Studio Build
+Фаза и задача: Устранение выбора предустановленного .NET 11 SDK (`11.0.101`) вместо установленного .NET 10 SDK (`10.0.405`) на `windows-latest` в GitHub Actions
+Что сделано:
+- Создан корневой `global.json` (`version: "10.0.100"`, `rollForward: "latestFeature"`, `allowPrerelease: false`), привязывающий `dotnet --version`, `dotnet test` и `dotnet publish` к ветке SDK `10.0.x`.
+- Проверена согласованность `global.json`, `actions/setup-dotnet@v4` (`dotnet-version: '10.0.x'`), `launcher/BuildPlan.Launcher.csproj` (`net10.0-windows`), `launcher/BuildPlan.Launcher.Tests/BuildPlan.Launcher.Tests.csproj` (`net10.0-windows`) и `scripts/build-portable-windows.ps1`; усилена диагностика активного SDK в CI и скрипте сборки.
+- Сохранён кроссплатформенный `package-lock.json`; добавлена проверка `global.json` и `TargetFramework` в `tests/p7_2_distribution.test.ts`.
+Команды проверки и результаты (Linux-контейнер):
+- node scripts/verify-platform-deps.mjs && npm test && npm run lint && compile_applet: пройдено (64/64 тестов).
+Что НЕ проверено:
+- Повторный прогон `.github/workflows/windows-build.yml` в GitHub Actions (`windows-latest`) после синхронизации с GitHub — задача остаётся незавершённой до зелёного прогона workflow и выпуска `BuildPlan-AI-Windows-x64-Portable.zip`.
+```
+
+
 
 
 

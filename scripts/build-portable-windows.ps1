@@ -52,6 +52,11 @@ try {
     if (-not (Test-Path "dist-server/server/prodServer.js")) { throw "dist-server/server/prodServer.js missing after build." }
 
     Write-Host "=== 3. Building self-contained BuildPlan.exe (.NET 10 win-x64) ===" -ForegroundColor Cyan
+    $activeDotnetVer = (dotnet --version).Trim()
+    Write-Host "Active .NET SDK (via global.json): $activeDotnetVer"
+    if (-not $activeDotnetVer.StartsWith("10.0.")) {
+        throw "Expected .NET 10.0.x SDK (via global.json), got $activeDotnetVer."
+    }
     $launcherPublishDir = Join-Path $RepoRoot "release\_launcher_publish"
     if (Test-Path $launcherPublishDir) { Remove-Item $launcherPublishDir -Recurse -Force }
 
