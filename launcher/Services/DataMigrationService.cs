@@ -63,7 +63,6 @@ public static class DataMigrationService
         }
 
         Directory.CreateDirectory(targetDataDir);
-        Directory.CreateDirectory(backupsDir);
 
         var targetHasData = HasDatabaseFiles(targetDataDir);
         if (targetHasData)
@@ -83,6 +82,7 @@ public static class DataMigrationService
 
         var stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
         var backupDir = Path.Combine(backupsDir, $"pre_migration_{stamp}");
+        // Only an accepted migration requires the backup destination. Failure here must still abort the copy.
         Directory.CreateDirectory(backupDir);
 
         // 1. Always back up source data AND existing target data (if any) BEFORE mutating target

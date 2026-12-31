@@ -48,8 +48,17 @@ it.runIf(process.platform === 'win32').each(['default', 'explicit', 'failed-star
           const { startProductionServer } = await tsImport(process.env.BP_BACKEND, __filename);
           const server = await startProductionServer({port: 0, registerSignalHandlers: false});
           try {
-            const h = await fetch('http://127.0.0.1:' + server.port + '/api/v1/health');
+            const base = 'http://127.0.0.1:' + server.port + '/api/v1';
+            const h = await fetch(base + '/health');
             if (!h.ok || (await h.json()).storageMode !== 'sqlite') throw Error('No healthy SQLite server');
+            // Startup is lazy. Exercise the real .env-selected directory when a safety copy is mandatory.
+            if (fs.existsSync(path.join(process.env.BP_EXPECTED, 'selected backups'))) throw Error('Eager backup directory');
+            const backup = await fetch(base + '/mvp/storage/backup?scope=database_only');
+            if (!backup.ok) throw Error('Synthetic backup failed');
+            const restore = await fetch(base + '/mvp/storage/restore', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' }, body: await backup.text()
+            });
+            if (!restore.ok || (await restore.json()).status !== 'restored') throw Error('Synthetic restore failed');
           } finally { await server.close(); }
         })().catch(e => {
           if (process.env.BP_MODE === 'failed-start' &&
@@ -93,6 +102,9 @@ it.runIf(process.platform === 'win32').each(['default', 'explicit', 'failed-star
       if (mode === 'explicit') expect(observed).toBe(alternate);
       expect(fs.existsSync(path.join(proj, 'missing-client-observed'))).toBe(mode === 'failed-start');
       expect(fs.existsSync(path.join(expected, 'selected backups'))).toBe(mode !== 'failed-start');
+      if (mode !== 'failed-start') {
+        expect(fs.readdirSync(path.join(expected, 'selected backups'))).toEqual([expect.stringMatching(/^pre_restore_.*\.json$/)]);
+      }
       expect(fs.existsSync(path.join(expected === proj ? alternate : proj, 'selected backups'))).toBe(false);
       expect(fs.existsSync(path.join(tmp, 'data', 'backups'))).toBe(false);
     } finally {

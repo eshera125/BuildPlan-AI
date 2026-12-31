@@ -83,6 +83,37 @@ public sealed class LauncherTests
     }
 
     [Fact]
+    public void UnavailableBackup_DoesNotBlockNormalStartOrDecline_ButPreventsMigration()
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"BuildPlan offline {Guid.NewGuid():N}");
+        try
+        {
+            var paths = new AppPaths(Path.Combine(root, "app"), Path.Combine(root, "config.json"), Path.Combine(root, "local"));
+            Directory.CreateDirectory(paths.DataRootDir);
+            File.WriteAllText(paths.BackupsDir, "unavailable as a directory");
+            paths.EnsureWritableDirectories();
+            var logger = new DiagnosticsLogger(paths.LogsDir);
+            var destination = Path.Combine(paths.DataDir, "buildplan.sqlite");
+            File.WriteAllText(destination, "existing synthetic project");
+            DataMigrationResult TryMigration(bool agree) => DataMigrationService.MigrateLegacyDataIfPresent(
+                paths.AppBaseDir, paths.DataDir, paths.BackupsDir, logger, _ => agree);
+            Assert.False(TryMigration(false).Migrated); // ordinary startup: no legacy source
+            var legacy = Directory.CreateDirectory(Path.Combine(paths.AppBaseDir, "data")).FullName;
+            var source = Path.Combine(legacy, "buildplan.sqlite");
+            File.WriteAllText(source, "synthetic legacy project");
+            Assert.True(TryMigration(false).SkippedBecauseDeclined);
+            Assert.ThrowsAny<IOException>(() => TryMigration(true));
+            Assert.Equal("existing synthetic project", File.ReadAllText(destination));
+            Assert.Equal("synthetic legacy project", File.ReadAllText(source));
+            Assert.Equal("unavailable as a directory", File.ReadAllText(paths.BackupsDir));
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
     public void DataMigrationService_CreatesBackupAndNeverOverwritesWithoutConfirmation()
     {
         var root = Path.Combine(Path.GetTempPath(), $"BuildPlan Mig {Guid.NewGuid():N}");

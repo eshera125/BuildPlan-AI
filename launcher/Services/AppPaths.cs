@@ -107,11 +107,12 @@ public sealed class AppPaths
     }
 
     /// <summary>
-    /// Creates all required user data subdirectories and verifies actual write access.
+    /// Creates the directories needed for ordinary startup. The backup destination may be offline;
+    /// the migration/restore operation itself must create its safety copy before overwriting data.
     /// </summary>
     public void EnsureWritableDirectories()
     {
-        var requiredDirs = new[] { DataRootDir, DataDir, BackupsDir, LogsDir, BrowserProfileDir, ConfigDir };
+        var requiredDirs = new[] { DataRootDir, DataDir, LogsDir, BrowserProfileDir, ConfigDir };
         foreach (var dir in requiredDirs)
         {
             try
@@ -126,8 +127,7 @@ public sealed class AppPaths
             }
         }
 
-        // Probe write permissions in DataDir and BackupsDir
-        foreach (var dir in new[] { DataDir, BackupsDir, LogsDir })
+        foreach (var dir in new[] { DataDir, LogsDir })
         {
             var probePath = Path.Combine(dir, $".write_probe_{Guid.NewGuid():N}.tmp");
             try

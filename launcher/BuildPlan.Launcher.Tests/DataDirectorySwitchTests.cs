@@ -53,7 +53,7 @@ public sealed class DataDirectorySwitchTests : IDisposable
         Assert.Equal(before, File.ReadAllBytes(_oldPaths.BootstrapConfigPath));
         Assert.Equal(["old.stop", "new.start"], _events);
         Assert.True(Directory.Exists(Path.Combine(NewRoot, "data")));
-        Assert.True(Directory.Exists(Path.Combine(NewRoot, "backups")));
+        Assert.False(Directory.Exists(Path.Combine(NewRoot, "backups"))); // created on demand, not on ordinary open
 
         ready.SetResult();
         var result = await operation;
@@ -78,6 +78,7 @@ public sealed class DataDirectorySwitchTests : IDisposable
         foreach (var (paths, marker) in new[] { (_oldPaths, "old"), (target, "target") })
         {
             Directory.CreateDirectory(Path.Combine(paths.DataDir, "uploads"));
+            Directory.CreateDirectory(paths.BackupsDir); // this fixture actually stores a backup
             File.WriteAllText(Path.Combine(paths.DataDir, "uploads", marker + ".txt"), "synthetic upload " + marker);
             File.WriteAllText(Path.Combine(paths.BackupsDir, marker + ".txt"), "synthetic backup " + marker);
         }

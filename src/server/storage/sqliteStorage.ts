@@ -78,7 +78,8 @@ export class SqliteMvpStorage implements MvpStorageAdapter {
     let sqlite: DatabaseSync | null = null;
     try {
       fs.mkdirSync(this.baseDir, { recursive: true });
-      fs.mkdirSync(this.backupsDir, { recursive: true });
+      // Do not probe a removable/network backup destination during ordinary local work.
+      // Migration and restore must create their safety copy before committing any data.
       sqlite = new DatabaseSync(this.location);
       sqlite.exec('PRAGMA journal_mode = WAL;');
       sqlite.exec('PRAGMA synchronous = FULL;');
@@ -288,11 +289,21 @@ export class SqliteMvpStorage implements MvpStorageAdapter {
       // Preserve a timestamped backup of the original JSON before migrating into SQLite
       const stamp = new Date().toISOString().replace(/[:.]/g, '-');
       const bakPath = path.join(this.backupsDir, `mvp_state.pre_sqlite_migration.${stamp}.json`);
-      fs.copyFileSync(this.legacyJsonPath, bakPath);
+      try {
+        fs.mkdirSync(this.backupsDir, { recursive: true });
+        fs.copyFileSync(this.legacyJsonPath, bakPath, fs.constants.COPYFILE_EXCL);
+      } catch (err) {
+        throw new StoragePersistenceError(
+          'STORAGE_MIGRATION_ERROR',
+          `Не удалось создать обязательную резервную копию перед миграцией (${this.backupsDir}). Исходный файл сохранён без изменений.`,
+          err,
+        );
+      }
 
       this.save(parsed);
       return parsed;
     } catch (err) {
+      if (err instanceof StoragePersistenceError && err.code === 'STORAGE_MIGRATION_ERROR') throw err;
       throw new StoragePersistenceError(
         'STORAGE_MIGRATION_ERROR',
         `Не удалось выполнить миграцию legacy-файла ${this.legacyJsonPath} в SQLite.`,

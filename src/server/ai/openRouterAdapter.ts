@@ -401,36 +401,34 @@ async function callOpenRouterWithRetries(
 ): Promise<OpenRouterTransportResponse> {
   let lastError = '';
   for (let attempt = 0; attempt < 3; attempt += 1) {
+    let resp: OpenRouterTransportResponse;
     try {
-      const resp = await transport(req);
-      if (resp.status === 401 || resp.status === 403) {
-        throw new Error('OpenRouter отклонил запрос (401/403): проверьте серверный ключ API.');
-      }
-      if (resp.status === 402) {
-        throw new Error(
-          'OpenRouter вернул 402: недостаточно средств или исчерпан лимит на стороне провайдера.',
-        );
-      }
-      if (resp.status === 429 || resp.status >= 500) {
-        lastError = `OpenRouter временно недоступен (HTTP ${resp.status}).`;
-        if (attempt < 2) {
-          await new Promise((r) => setTimeout(r, 150 * (attempt + 1)));
-          continue;
-        }
-        throw new Error(lastError);
-      }
-      if (resp.status < 200 || resp.status >= 300) {
-        throw new Error(`Ошибка OpenRouter (HTTP ${resp.status}).`);
-      }
-      return resp;
+      resp = await transport(req);
     } catch (err) {
-      if (err instanceof Error && err.name === 'AbortError') {
-        lastError = `Таймаут запроса к OpenRouter (${timeoutSeconds} с).`;
+      if (err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError')) {
+        lastError = `Таймаут запроса к OpenRouter (${timeoutSeconds} с). Повторите позже или продолжите вручную.`;
         if (attempt === 2) throw new Error(lastError);
-      } else {
-        throw err;
+        continue;
       }
+      // Transport diagnostics may contain sensitive request details. Never expose them to the client/logs.
+      throw new Error('Не удалось связаться с OpenRouter. Проверьте соединение или продолжите вручную.');
     }
+    if (resp.status === 401 || resp.status === 403) {
+      throw new Error('OpenRouter отклонил запрос (401/403): проверьте серверный ключ API.');
+    }
+    if (resp.status === 402) {
+      throw new Error('OpenRouter вернул 402: недостаточно средств или исчерпан лимит на стороне провайдера.');
+    }
+    if (resp.status === 429 || resp.status >= 500) {
+      lastError = resp.status === 429
+        ? 'OpenRouter ограничил частоту запросов (HTTP 429). Повторите позже или продолжите вручную.'
+        : `OpenRouter временно недоступен (HTTP ${resp.status}).`;
+      if (attempt === 2) throw new Error(lastError);
+      await new Promise((r) => setTimeout(r, 150 * (attempt + 1)));
+      continue;
+    }
+    if (resp.status < 200 || resp.status >= 300) throw new Error(`Ошибка OpenRouter (HTTP ${resp.status}).`);
+    return resp;
   }
   throw new Error(lastError || 'Не удалось получить ответ от OpenRouter.');
 }

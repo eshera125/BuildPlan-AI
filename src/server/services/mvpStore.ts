@@ -1088,7 +1088,16 @@ export class MvpDataStore {
       options?.adapter ?? new SqliteMvpStorage(this.baseDir, 'buildplan.sqlite', options?.backupsDir);
     this.db = buildSeededDatabase();
     this.lastCommittedState = structuredClone(this.db);
-    this.init();
+    try {
+      this.init();
+    } catch (err) {
+      // There is no returned store to close after failed startup (e.g. unavailable migration backup).
+      // Release our own SQLite handle, but not an adapter supplied by the caller.
+      if (!options?.adapter) {
+        try { this.adapter.close(); } catch { /* keep the original initialization error */ }
+      }
+      throw err;
+    }
   }
 
   private init(): void {
