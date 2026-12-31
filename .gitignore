@@ -73,5 +73,6 @@ Desktop.ini
 .antigravity/
 .gemini/
 .claude/
+.commandcode/
 
 # Keep lock files and migrations tracked.
