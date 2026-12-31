@@ -72,7 +72,7 @@ export async function createProject(payload: {
   clientName?: string;
   contractorName?: string;
   taxBasis: TaxBasis;
-  vatRatePct?: string | null;
+  vatRatePct?: string;
   defaultSupplyMode: SupplyMode;
   plannedStartDate: string;
   contractualFinishDate: string | null;
@@ -136,7 +136,7 @@ export async function confirmEstimateImport(
     label: string;
     comment?: string;
     taxBasis: TaxBasis;
-    vatRatePct?: string | null;
+    vatRatePct?: string;
     defaultSupplyMode: SupplyMode;
     parentVersionId?: string | null;
     saveProfileName?: string;

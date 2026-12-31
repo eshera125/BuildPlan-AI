@@ -464,8 +464,12 @@ describe('P7.2 — Windows Launcher & GitHub Actions Distribution Manifests', ()
     expect(workflow).toContain('cancel-in-progress:');
     expect(workflow).toContain('verify-node:');
     expect(workflow).toContain('verify-launcher:');
+    expect(workflow).toContain('verify-browser-e2e:');
+    expect(workflow).toContain('BUILDPLAN_E2E_BROWSER: chromium');
+    expect(workflow).toContain('run: npx playwright install chromium');
+    expect(workflow).toContain('run: npm run test:e2e');
     expect(workflow).toContain('package-windows-portable:');
-    expect(workflow).toContain('needs: [verify-node, verify-launcher]');
+    expect(workflow).toContain('needs: [verify-node, verify-launcher, verify-browser-e2e]');
     expect(workflow).toContain('windows-latest');
     expect(workflow).toContain('node:sqlite');
     expect(workflow).toContain('npm ci');

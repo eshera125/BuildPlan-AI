@@ -219,7 +219,7 @@ export function EstimateTab({
         sourceFileId: preview.sourceFile.id,
         label: importLabel.trim() || `Версия импорта (${activeSheet.name})`,
         taxBasis: importTaxBasis,
-        vatRatePct: importTaxBasis === 'without_vat' ? null : importVatRatePct.trim() || '20',
+        vatRatePct: importTaxBasis === 'without_vat' ? undefined : importVatRatePct.trim() || '20',
         defaultSupplyMode: importSupplyMode,
         parentVersionId: activeVersion?.id ?? null,
         saveProfileName: saveProfileName.trim() || undefined,

@@ -12,6 +12,8 @@
     "build:server": "tsc -p tsconfig.server.json",
     "build:prod": "npm run build && npm run build:server",
     "test": "vitest run",
+    "pretest:e2e": "npm run build:prod",
+    "test:e2e": "playwright test",
     "test:watch": "vitest",
     "lint": "tsc --noEmit && eslint ."
   },
@@ -28,6 +30,7 @@
   },
   "devDependencies": {
     "@eslint/js": "9.39.5",
+    "@playwright/test": "^1.66.1",
     "@tailwindcss/vite": "4.1.11",
     "@types/express": "5.0.0",
     "@types/multer": "^2.3.0",

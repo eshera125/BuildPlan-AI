@@ -14,7 +14,7 @@ interface ProjectsTabProps {
     clientName: string;
     contractorName: string;
     taxBasis: TaxBasis;
-    vatRatePct?: string | null;
+    vatRatePct?: string;
     defaultSupplyMode: SupplyMode;
     plannedStartDate: string;
     contractualFinishDate: string | null;
@@ -61,7 +61,7 @@ export function ProjectsTab({
         clientName: clientName.trim(),
         contractorName: contractorName.trim(),
         taxBasis,
-        vatRatePct: taxBasis === 'without_vat' ? null : vatRatePct.trim() || '20',
+        vatRatePct: taxBasis === 'without_vat' ? undefined : vatRatePct.trim() || '20',
         defaultSupplyMode,
         plannedStartDate,
         contractualFinishDate: contractualFinishDate || null,
