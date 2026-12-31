@@ -1,9 +1,10 @@
-import { spawnSync } from 'node:child_process';
+import { execFile, type ExecFileException } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { expect, it } from 'vitest';
 
 // Test the PowerShell wrapper, including the caller's environment after it returns.
@@ -11,10 +12,11 @@ import { expect, it } from 'vitest';
 const script = fileURLToPath(new URL('../scripts/start.ps1', import.meta.url));
 const backend = new URL('../src/server/prodServer.ts', import.meta.url).href;
 const tsxApi = createRequire(import.meta.url).resolve('tsx/esm/api');
+const execFileAsync = promisify(execFile);
 
 it.runIf(process.platform === 'win32').each(['default', 'explicit', 'failed-start'])(
   'start.ps1 -Prod resolves the source .env and restores APP_ROOT_DIR: %s',
-  (mode) => {
+  async (mode) => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-start-env-'));
     try {
       const proj = path.join(tmp, 'source copy');
@@ -93,10 +95,11 @@ it.runIf(process.platform === 'win32').each(['default', 'explicit', 'failed-star
         BP_PROJECT: proj, BP_EXPECTED: expected, BP_BACKEND: backend, BP_TSX_API: tsxApi, BP_MODE: mode,
       };
       if (mode === 'explicit') env.APP_ROOT_DIR = alternate;
-      const run = spawnSync(shell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', wrapper],
-        { cwd: tmp, env, encoding: 'utf8', windowsHide: true, timeout: 45_000 });
-      expect(run.error).toBeUndefined();
-      expect(run.status, run.stdout + run.stderr).toBe(0);
+      // Keep the worker responsive to Vitest RPC while PowerShell and npm run on a slow host.
+      await execFileAsync(shell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', wrapper],
+        { cwd: tmp, env, encoding: 'utf8', windowsHide: true, timeout: 45_000 }).catch((error: ExecFileException) => {
+        throw new Error(`PowerShell wrapper failed (${error.code ?? error.signal ?? error.message}):\n${error.stdout ?? ''}${error.stderr ?? ''}`, { cause: error });
+      });
       const observed = fs.readFileSync(path.join(proj, 'root-observed'), 'utf8');
       expect(fs.realpathSync.native(observed)).toBe(fs.realpathSync.native(expected));
       if (mode === 'explicit') expect(observed).toBe(alternate);
