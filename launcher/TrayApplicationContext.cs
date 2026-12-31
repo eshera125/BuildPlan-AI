@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.Reflection;
-using BuildPlan.Launcher.Models;
 using BuildPlan.Launcher.Services;
 using Microsoft.Win32;
 
@@ -18,10 +17,9 @@ public sealed class TrayApplicationContext : ApplicationContext
     private readonly ToolStripMenuItem _openMenuItem;
     private readonly ToolStripMenuItem _restartMenuItem;
 
-    private LauncherConfig _config;
-    private AppPaths _paths;
-    private DiagnosticsLogger _logger;
-    private ServerHostManager _server;
+    private readonly DataDirectorySwitchCoordinator _directorySwitch;
+    private DataDirectorySession Active => _directorySwitch.Current;
+    private Task<DirectorySwitchResult>? _pendingSwitch;
     private bool _isBusy;
     private bool _isExiting;
 
@@ -30,10 +28,8 @@ public sealed class TrayApplicationContext : ApplicationContext
         _singleInstance = singleInstance;
         _uiContext = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
 
-        _paths = AppPaths.Resolve(out _config);
-        Directory.CreateDirectory(_paths.LogsDir);
-        _logger = new DiagnosticsLogger(_paths.LogsDir);
-        _server = new ServerHostManager(_paths, _logger);
+        var paths = AppPaths.Resolve(out var config);
+        _directorySwitch = new DataDirectorySwitchCoordinator(paths, config);
 
         _openMenuItem = new ToolStripMenuItem("Открыть BuildPlan AI", null, (_, _) => OpenAppWindow())
         {
@@ -45,9 +41,9 @@ public sealed class TrayApplicationContext : ApplicationContext
         menu.Items.Add(_openMenuItem);
         menu.Items.Add(_restartMenuItem);
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add(new ToolStripMenuItem("Открыть папку данных", null, (_, _) => OpenFolder(_paths.DataDir)));
-        menu.Items.Add(new ToolStripMenuItem("Открыть папку резервных копий", null, (_, _) => OpenFolder(_paths.BackupsDir)));
-        menu.Items.Add(new ToolStripMenuItem("Изменить папку данных…", null, async (_, _) => await ChangeDataDirectoryAsync()));
+        menu.Items.Add(new ToolStripMenuItem("Открыть папку данных", null, (_, _) => OpenFolder(Active.Paths.DataDir)));
+        menu.Items.Add(new ToolStripMenuItem("Открыть папку резервных копий", null, (_, _) => OpenFolder(Active.Paths.BackupsDir)));
+        menu.Items.Add(new ToolStripMenuItem("Подключить папку данных…", null, async (_, _) => await ChangeDataDirectoryAsync()));
         menu.Items.Add(new ToolStripMenuItem("Открыть журнал ошибок", null, (_, _) => OpenLogs()));
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(new ToolStripMenuItem("О программе", null, (_, _) => ShowAboutDialog()));
@@ -109,36 +105,36 @@ public sealed class TrayApplicationContext : ApplicationContext
 
         try
         {
-            var validationError = _paths.ValidateRuntimeFiles();
+            var validationError = Active.Paths.ValidateRuntimeFiles();
             if (validationError is not null)
             {
-                _logger.Error(validationError);
+                Active.Logger.Error(validationError);
                 MessageBox.Show(validationError, "BuildPlan AI — Ошибка запуска", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 await ExitApplicationAsync();
                 return;
             }
 
-            _paths.EnsureWritableDirectories();
+            Active.Paths.EnsureWritableDirectories();
 
             // Safe migration from legacy app-local data directory (with backup + overwrite confirmation)
             DataMigrationService.MigrateLegacyDataIfPresent(
-                _paths.AppBaseDir,
-                _paths.DataDir,
-                _paths.BackupsDir,
-                _logger,
+                Active.Paths.AppBaseDir,
+                Active.Paths.DataDir,
+                Active.Paths.BackupsDir,
+                Active.Logger,
                 prompt => MessageBox.Show(
                     prompt,
                     "BuildPlan AI — Перенос данных",
                     MessageBoxButtons.YesNo,
                     MessageBoxIcon.Question) == DialogResult.Yes);
 
-            await _server.StartAsync(_config.PreferredPort);
-            _trayIcon.Text = $"BuildPlan AI (127.0.0.1:{_server.Port})";
+            await _directorySwitch.StartCurrentAsync();
+            _trayIcon.Text = $"BuildPlan AI (127.0.0.1:{Active.Server.Port})";
             OpenAppWindow();
         }
         catch (Exception ex)
         {
-            _logger.Error("Ошибка запуска BuildPlan AI", ex);
+            Active.Logger.Error("Ошибка запуска BuildPlan AI", ex);
             _trayIcon.Text = "BuildPlan AI — ошибка запуска";
             var result = MessageBox.Show(
                 $"Не удалось запустить BuildPlan AI:\n\n{ex.Message}\n\nОткрыть журнал диагностики?",
@@ -160,17 +156,17 @@ public sealed class TrayApplicationContext : ApplicationContext
     private void OpenAppWindow()
     {
         if (_isExiting) return;
-        if (!_server.IsRunning || string.IsNullOrEmpty(_server.BaseUrl))
+        if (!Active.Server.IsRunning || string.IsNullOrEmpty(Active.Server.BaseUrl))
         {
             _ = RestartServerAsync();
             return;
         }
 
         var launch = EdgeBrowserLauncher.OpenApplication(
-            _server.BaseUrl,
-            _paths.BrowserProfileDir,
-            _config.PreferDefaultBrowser,
-            _logger,
+            Active.Server.BaseUrl,
+            Active.Paths.BrowserProfileDir,
+            Active.Config.PreferDefaultBrowser,
+            Active.Logger,
             prompt => MessageBox.Show(
                 prompt,
                 "BuildPlan AI — Выбор браузера",
@@ -192,14 +188,14 @@ public sealed class TrayApplicationContext : ApplicationContext
 
         try
         {
-            _logger.Info("Перезапуск локального сервера по запросу пользователя.");
-            await _server.StartAsync(_config.PreferredPort);
-            _trayIcon.Text = $"BuildPlan AI (127.0.0.1:{_server.Port})";
+            Active.Logger.Info("Перезапуск локального сервера по запросу пользователя.");
+            await _directorySwitch.StartCurrentAsync();
+            _trayIcon.Text = $"BuildPlan AI (127.0.0.1:{Active.Server.Port})";
             OpenAppWindow();
         }
         catch (Exception ex)
         {
-            _logger.Error("Ошибка перезапуска сервера", ex);
+            Active.Logger.Error("Ошибка перезапуска сервера", ex);
             _trayIcon.Text = "BuildPlan AI — ошибка";
             MessageBox.Show(
                 $"Не удалось перезапустить BuildPlan AI:\n\n{ex.Message}",
@@ -218,71 +214,60 @@ public sealed class TrayApplicationContext : ApplicationContext
     {
         if (_isBusy || _isExiting) return;
 
-        using var dialog = new FolderBrowserDialog
-        {
-            Description = "Выберите новый корневой каталог рабочих данных BuildPlan AI (будут созданы data, backups, logs, config)",
-            SelectedPath = _paths.DataRootDir,
-            UseDescriptionForTitle = true
-        };
-
-        if (dialog.ShowDialog() != DialogResult.OK || string.IsNullOrWhiteSpace(dialog.SelectedPath))
-        {
-            return;
-        }
-
-        var newRoot = Path.GetFullPath(dialog.SelectedPath);
-        if (string.Equals(newRoot, _paths.DataRootDir, StringComparison.OrdinalIgnoreCase))
-        {
-            return;
-        }
-
-        var confirm = MessageBox.Show(
-            $"Изменить каталог рабочих данных на:\n{newRoot}\n\n" +
-            "Сервер будет перезапущен с новым каталогом данных. Существующие файлы в прежнем каталоге не удаляются.",
-            "BuildPlan AI — Смена каталога данных",
-            MessageBoxButtons.YesNo,
-            MessageBoxIcon.Question);
-
-        if (confirm != DialogResult.Yes)
-        {
-            return;
-        }
-
         _isBusy = true;
         UpdateMenuEnabled(false);
         try
         {
-            var candidatePaths = new AppPaths(_paths.AppBaseDir, _paths.BootstrapConfigPath, newRoot);
-            candidatePaths.EnsureWritableDirectories();
-
-            await _server.StopAsync();
-            _server.Dispose();
-
-            _config.DataRootDir = newRoot;
-            _config.Save(_paths.BootstrapConfigPath);
-
-            _paths = candidatePaths;
-            _logger = new DiagnosticsLogger(_paths.LogsDir);
-            _server = new ServerHostManager(_paths, _logger);
-
-            await _server.StartAsync(_config.PreferredPort);
-            _trayIcon.Text = $"BuildPlan AI (127.0.0.1:{_server.Port})";
-            OpenAppWindow();
+            using var dialog = new FolderBrowserDialog
+            {
+                Description = "Выберите корневую папку BuildPlan AI, а не её подпапку data",
+                SelectedPath = Active.Paths.DataRootDir,
+                UseDescriptionForTitle = true
+            };
+            var selected = dialog.ShowDialog() == DialogResult.OK ? dialog.SelectedPath : null;
+            await DataDirectorySelection.ConnectIfConfirmedAsync(
+                Active.Paths.DataRootDir, selected,
+                root => !_isExiting && MessageBox.Show(
+                    $"Подключить папку данных?\n{root}\n\n" +
+                    "Файлы из текущей папки не будут скопированы или удалены. " +
+                    "Если в выбранной папке уже есть проекты BuildPlan AI, откроются они. " +
+                    "Если папка пуста, будет создана новая база без ваших прежних проектов.",
+                    "BuildPlan AI — Подключение папки данных", MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes,
+                ConnectDataDirectoryAsync);
         }
         catch (Exception ex)
         {
-            _logger.Error("Ошибка смены каталога данных", ex);
-            MessageBox.Show(
-                $"Не удалось переключить каталог данных:\n\n{ex.Message}",
-                "BuildPlan AI — Ошибка",
-                MessageBoxButtons.OK,
-                MessageBoxIcon.Error);
+            if (!_isExiting)
+            {
+                Active.Logger.Error("Ошибка выбора папки данных", ex);
+                MessageBox.Show(ex.Message, "BuildPlan AI — Ошибка", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
         }
         finally
         {
             _isBusy = false;
-            UpdateMenuEnabled(true);
+            _pendingSwitch = null;
+            if (!_isExiting) UpdateMenuEnabled(true);
         }
+    }
+
+    private async Task ConnectDataDirectoryAsync(string root)
+    {
+        if (_isExiting) return;
+        _trayIcon.Text = "BuildPlan AI — подключение папки…";
+        _pendingSwitch = _directorySwitch.ConnectAsync(root);
+        var result = await _pendingSwitch;
+        if (_isExiting) return;
+
+        _trayIcon.Text = Active.Server.IsRunning ? $"BuildPlan AI (127.0.0.1:{Active.Server.Port})" : "BuildPlan AI — сервер остановлен";
+        if (result.Error is not null)
+        {
+            Active.Logger.Error(result.Error);
+            MessageBox.Show(result.Error, "BuildPlan AI — Ошибка подключения", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+        if (!_isExiting && result.Status is (DirectorySwitchStatus.Connected or DirectorySwitchStatus.PreviousRestored))
+            OpenAppWindow();
     }
 
     private void OpenFolder(string path)
@@ -298,24 +283,24 @@ public sealed class TrayApplicationContext : ApplicationContext
         }
         catch (Exception ex)
         {
-            _logger.Warn($"Не удалось открыть папку «{path}»: {ex.Message}");
+            Active.Logger.Warn($"Не удалось открыть папку «{path}»: {ex.Message}");
             MessageBox.Show($"Не удалось открыть папку:\n{path}", "BuildPlan AI", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
     }
 
     private void OpenLogs()
     {
-        var serverLog = _logger.CurrentServerLogPath;
-        var launcherLog = _logger.CurrentLauncherLogPath;
+        var serverLog = Active.Logger.CurrentServerLogPath;
+        var launcherLog = Active.Logger.CurrentLauncherLogPath;
         var target = File.Exists(launcherLog)
             ? launcherLog
             : File.Exists(serverLog)
                 ? serverLog
-                : _paths.LogsDir;
+                : Active.Paths.LogsDir;
 
         try
         {
-            Directory.CreateDirectory(_paths.LogsDir);
+            Directory.CreateDirectory(Active.Paths.LogsDir);
             Process.Start(new ProcessStartInfo
             {
                 FileName = target,
@@ -324,26 +309,26 @@ public sealed class TrayApplicationContext : ApplicationContext
         }
         catch
         {
-            OpenFolder(_paths.LogsDir);
+            OpenFolder(Active.Paths.LogsDir);
         }
     }
 
     private void ShowAboutDialog()
     {
         var version = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "0.1.0";
-        var health = _server.LastHealth;
-        var statusLine = _server.IsRunning
-            ? $"Сервер запущен: {_server.BaseUrl} (SQLite, Node {health?.NodeVersion ?? "22"})"
+        var health = Active.Server.LastHealth;
+        var statusLine = Active.Server.IsRunning
+            ? $"Сервер запущен: {Active.Server.BaseUrl} (SQLite, Node {health?.NodeVersion ?? "22"})"
             : "Сервер остановлен";
 
         MessageBox.Show(
             $"BuildPlan AI — локальный инструмент подрядчика\n" +
             $"Версия лаунчера: {version}\n" +
             $"Статус: {statusLine}\n\n" +
-            $"Каталог программы: {_paths.AppBaseDir}\n" +
-            $"Каталог данных: {_paths.DataDir}\n" +
-            $"Резервные копии: {_paths.BackupsDir}\n" +
-            $"Журналы: {_paths.LogsDir}\n\n" +
+            $"Каталог программы: {Active.Paths.AppBaseDir}\n" +
+            $"Каталог данных: {Active.Paths.DataDir}\n" +
+            $"Резервные копии: {Active.Paths.BackupsDir}\n" +
+            $"Журналы: {Active.Paths.LogsDir}\n\n" +
             "Для завершения работы программы используйте пункт «Выход» в системном трее.",
             "О программе — BuildPlan AI",
             MessageBoxButtons.OK,
@@ -358,8 +343,8 @@ public sealed class TrayApplicationContext : ApplicationContext
 
     private void OnSessionEnding(object? sender, SessionEndingEventArgs e)
     {
-        _logger.Info($"Получено событие завершения сеанса Windows ({e.Reason}), остановка сервера.");
-        _server.Dispose();
+        Active.Logger.Info($"Получено событие завершения сеанса Windows ({e.Reason}), остановка сервера.");
+        Active.Server.Dispose();
     }
 
     private async Task ExitApplicationAsync()
@@ -371,11 +356,14 @@ public sealed class TrayApplicationContext : ApplicationContext
         _trayIcon.Text = "BuildPlan AI — завершение…";
         try
         {
-            await _server.StopAsync();
+            // A candidate owns its process before becoming Active. Let the transaction
+            // finish or roll back, then shut down the actual active host.
+            if (_pendingSwitch is not null) await _pendingSwitch;
+            await Active.Server.StopAsync();
         }
         finally
         {
-            _server.Dispose();
+            Active.Server.Dispose();
             _trayIcon.Visible = false;
             _trayIcon.Dispose();
             _singleInstance.Dispose();

@@ -17,7 +17,7 @@ public sealed record ServerHealthSnapshot(
 /// Verifies server readiness AND exact process identity via per-launch instance token.
 /// Shuts down ONLY its own child server process without killing external node.exe processes.
 /// </summary>
-public sealed class ServerHostManager : IDisposable
+public sealed class ServerHostManager : ILauncherServer
 {
     private readonly AppPaths _paths;
     private readonly DiagnosticsLogger _logger;
@@ -44,7 +44,11 @@ public sealed class ServerHostManager : IDisposable
         };
     }
 
-    public async Task StartAsync(int? preferredPort = null, CancellationToken ct = default)
+    public Task StartAsync(int? preferredPort = null, CancellationToken ct = default) =>
+        StartOnAllocatedPortAsync(() => new DataDirectoryPorts(_paths.BootstrapConfigPath)
+            .Allocate(_paths.DataRootDir, preferredPort), ct);
+
+    public async Task StartOnAllocatedPortAsync(Func<int> allocatePort, CancellationToken ct = default)
     {
         await StopAsync();
 
@@ -56,7 +60,7 @@ public sealed class ServerHostManager : IDisposable
 
         _paths.EnsureWritableDirectories();
 
-        Port = PortAllocator.AllocateLoopbackPort(preferredPort);
+        Port = allocatePort(); // do not silently substitute another origin on bind failure
         InstanceToken = Guid.NewGuid().ToString("N");
         LastHealth = null;
         while (_recentErrors.TryDequeue(out _)) { }

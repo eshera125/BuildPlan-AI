@@ -7,13 +7,13 @@ namespace BuildPlan.Launcher.Models;
 /// Persisted non-secret launcher settings stored in %LOCALAPPDATA%\BuildPlanAI\config\launcher-config.json.
 /// API keys (such as OPENROUTER_API_KEY) are NEVER stored here or logged.
 /// </summary>
-public sealed class LauncherConfig
+public sealed record LauncherConfig
 {
-    public string? DataRootDir { get; set; }
+    public string? DataRootDir { get; init; }
 
-    public int? PreferredPort { get; set; }
+    public int? PreferredPort { get; init; }
 
-    public bool PreferDefaultBrowser { get; set; }
+    public bool PreferDefaultBrowser { get; init; }
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -49,9 +49,28 @@ public sealed class LauncherConfig
             Directory.CreateDirectory(dir);
         }
 
-        var tmpPath = configFilePath + ".tmp";
-        var json = JsonSerializer.Serialize(this, JsonOptions);
-        File.WriteAllText(tmpPath, json, System.Text.Encoding.UTF8);
-        File.Move(tmpPath, configFilePath, overwrite: true);
+        // Stage beside the destination: either the rename commits the entire file,
+        // or the previous configuration (including an absent file) stays intact.
+        var tmpPath = configFilePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        var ownsTempFile = false;
+        try
+        {
+            using (var stream = new FileStream(tmpPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                ownsTempFile = true;
+                JsonSerializer.Serialize(stream, this, JsonOptions);
+            }
+            File.Move(tmpPath, configFilePath, overwrite: true);
+        }
+        catch
+        {
+            if (ownsTempFile)
+            {
+                try { File.Delete(tmpPath); }
+                catch (IOException) { /* Preserve the original save error. */ }
+                catch (UnauthorizedAccessException) { }
+            }
+            throw;
+        }
     }
 }
