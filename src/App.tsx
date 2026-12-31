@@ -23,6 +23,8 @@ import {
   createProject,
   createScenario,
   deleteScenario,
+  workspaceChangeChannel,
+  type WorkspaceChange,
   fetchMvpBootstrap,
   fetchProjectWorkspace,
   freezeScenario,
@@ -34,7 +36,7 @@ import {
   updateScenario,
 } from './api/mvpClient';
 import { CatalogTab } from './components/mvp/CatalogTab';
-import { EconomicsScenariosTab } from './components/mvp/EconomicsScenariosTab';
+import { EconomicsScenariosTab, type ExplorerCheck } from './components/mvp/EconomicsScenariosTab';
 import { EstimateTab } from './components/mvp/EstimateTab';
 import { ExportTab } from './components/mvp/ExportTab';
 import { OperationsTab } from './components/mvp/OperationsTab';
@@ -43,6 +45,7 @@ import { ProjectsTab } from './components/mvp/ProjectsTab';
 import { ScheduleTab } from './components/mvp/ScheduleTab';
 import { SettingsTab } from './components/mvp/SettingsTab';
 import { ScenarioSaveQueue, type ScenarioSaveState } from './utils/scenarioSaveQueue';
+import { estimateLinesRevision, variantEstimateIsCurrent } from './shared/variantEstimateRevision';
 
 type NavTab =
   | 'overview'
@@ -83,6 +86,9 @@ export default function App() {
 
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [revisionCheck, setRevisionCheck] = useState<{
+    projectId: string; scenarioId: string; status: ExplorerCheck;
+  } | null>(null);
   const [saveState, setSaveState] = useState<ScenarioSaveState>({ kind: 'ready' });
   const [savedRevision, setSavedRevision] = useState<string | null>(null);
   const [transitionMessage, setTransitionMessage] = useState<string | null>(null);
@@ -97,6 +103,7 @@ export default function App() {
     selectedProject.current === id && view.current === generation, []);
   const read = useRef<AbortController | null>(null);
   const acknowledged = useRef(0);
+  const freshnessSignal = useRef(0);
   const selectionWrite = useRef<Promise<void>>(Promise.resolve());
   const projectSelectionWrite = useRef<Promise<void>>(Promise.resolve());
   const rememberSelection = (projectId: string, generation: number) => {
@@ -123,23 +130,38 @@ export default function App() {
     return view.current;
   }, [writer]);
 
-  const loadWorkspace = useCallback(async (projectId: string, generation: number) => {
+  const loadWorkspace = useCallback(async (projectId: string, generation: number, keepEditor?: string) => {
     if (!ownsView(projectId, generation)) return false;
     read.current?.abort();
     const controller = new AbortController();
     read.current = controller;
-    const revision = acknowledged.current;
-    try {
-      const ws = await fetchProjectWorkspace(projectId, controller.signal);
-      if (controller.signal.aborted || !ownsView(projectId, generation)) return false;
-      if (ws.project.id !== projectId) throw new Error('Получены данные другого объекта. Откройте выбранный объект ещё раз.');
-      // A read started before a newer PUT acknowledgement must not restore its older snapshot.
-      if (revision !== acknowledged.current) return false;
-      setWorkspace(ws);
-      return true;
-    } catch (err) {
-      if (controller.signal.aborted || !ownsView(projectId, generation)) return false;
-      throw err;
+    for (;;) {
+      const revision = acknowledged.current;
+      const signalAtStart = freshnessSignal.current;
+      try {
+        const ws = await fetchProjectWorkspace(projectId, controller.signal);
+        if (controller.signal.aborted || !ownsView(projectId, generation)) return false;
+        // A read already in flight cannot acknowledge a later revision hint.
+        // The transition owns this read: keep its editor locked and read again.
+        if (signalAtStart !== freshnessSignal.current) continue;
+        if (ws.project.id !== projectId) throw new Error('Получены данные другого объекта. Откройте выбранный объект ещё раз.');
+        // Never restore data read before a local save. A background probe still
+        // owes the editor a verified answer, so retry against the saved revision.
+        if (revision !== acknowledged.current) {
+          if (keepEditor) continue;
+          return false;
+        }
+        // A probe is not a navigation: another tab's project-wide selector must
+        // not discard a draft in this window while its scenario still exists.
+        setWorkspace(keepEditor && ws.project.activeScenarioId !== keepEditor && ws.scenarios.some(s => s.id === keepEditor)
+          ? { ...ws, project: { ...ws.project, activeScenarioId: keepEditor } } : ws);
+        setRevisionCheck(null);
+        return true;
+      } catch (err) {
+        if (controller.signal.aborted || !ownsView(projectId, generation)) return false;
+        if (signalAtStart !== freshnessSignal.current) continue;
+        throw err;
+      }
     }
   }, [ownsView]);
 
@@ -213,6 +235,56 @@ export default function App() {
   const activeEdit = !persistedScenario?.isFrozen && saveState.kind !== 'ready' && saveState.draft.id === persistedScenario?.id
     && saveState.draft.projectId === workspace?.project.id ? saveState : null;
   const activeScenario = activeEdit?.draft ?? persistedScenario;
+  const linkedEstimate = workspace?.estimateVersions.find(v => v.id === persistedScenario?.estimateVersionId) ?? null;
+  const editorId = persistedScenario?.id;
+  const editorSnapshot = persistedScenario?.latestSnapshot?.id ?? null;
+  const editorFrozen = persistedScenario?.isFrozen;
+  const linkedId = linkedEstimate?.id;
+  const linkedRevision = linkedEstimate && estimateLinesRevision(linkedEstimate);
+  const verifyRevision = useCallback((reason: 'estimate' | 'scenario') => {
+    if (!activeProjectId || !editorId || selectedProject.current !== activeProjectId) return;
+    // changeView increments the generation before the transition's render can
+    // replace this listener. Its hints still belong to the selected project.
+    if (!transition.current && !ownsView(activeProjectId, renderedView)) return;
+    ++freshnessSignal.current;
+    const check = { projectId: activeProjectId, scenarioId: editorId, status: reason };
+    setRevisionCheck(check); // stop showing/applying candidates BEFORE waiting for the server
+    if (transition.current) return; // the transition's workspace read will service this hint
+    void loadWorkspace(activeProjectId, renderedView, editorId).catch(() => {
+      // This is an optional freshness check, not a fatal initial load. Preserve
+      // both the mounted editor and the queue's unacknowledged values / retry.
+      setRevisionCheck(current => current === check ? { ...check, status: 'unavailable' } : current);
+    });
+  }, [activeProjectId, editorId, renderedView, ownsView, loadWorkspace]);
+  useEffect(() => {
+    if (!activeProjectId || !editorId) return;
+    const channel = workspaceChangeChannel();
+    const onChanged = ({ data }: MessageEvent<WorkspaceChange>) => {
+      if (data?.projectId !== activeProjectId) return;
+      // A clone or selection may be opening another editor in this project;
+      // until the workspace arrives, don't filter hints against the old editor.
+      if (transition.current) { verifyRevision('scenarioId' in data ? 'scenario' : 'estimate'); return; }
+      if ('scenarioId' in data) {
+        if (data.scenarioId === editorId && (data.snapshotId !== editorSnapshot || data.isFrozen !== editorFrozen)) verifyRevision('scenario');
+      } else if (linkedId && data.versionId === linkedId && data.revision !== linkedRevision) verifyRevision('estimate');
+    };
+    const refresh = () => verifyRevision('scenario');
+    const onVisible = () => { if (document.visibilityState === 'visible') refresh(); };
+    channel?.addEventListener('message', onChanged);
+    if (activeTab === 'economics') {
+      window.addEventListener('focus', refresh);
+      window.addEventListener('online', refresh);
+      window.addEventListener('offline', refresh);
+      document.addEventListener('visibilitychange', onVisible);
+    }
+    return () => {
+      channel?.removeEventListener('message', onChanged);
+      window.removeEventListener('focus', refresh);
+      window.removeEventListener('online', refresh);
+      window.removeEventListener('offline', refresh);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [activeProjectId, editorId, editorSnapshot, editorFrozen, linkedId, linkedRevision, activeTab, verifyRevision]);
   useLayoutEffect(() => {
     // A restore or server-side selection change can replace the active record
     // without going through either local switcher.
@@ -609,8 +681,15 @@ export default function App() {
               activeScenario={activeScenario}
               activeBaseline={activeBaseline}
               editState={activeEdit?.kind ?? 'ready'}
+              estimateIsCurrent={variantEstimateIsCurrent(activeScenario, linkedEstimate)}
+              revisionCheck={revisionCheck?.projectId === workspace.project.id && revisionCheck.scenarioId === activeScenario.id
+                ? revisionCheck.status : null}
+              onVerifyRevision={() => verifyRevision('scenario')}
+              onRecalculateEstimate={() => runScenarioTransition('Обновляется расчёт по смете…', () => updateScenario(activeScenario.id, {}))}
               onSelectScenario={(sid) => void handleSelectScenario(sid)}
               onUpdateScenario={handleUpdateScenario}
+              onApplyVariant={(snapshotId, patch) => runScenarioTransition('Применяется вариант…', () =>
+                updateScenario(activeScenario.id, { ...patch, snapshotId }))}
               onCloneScenario={handleCloneScenario}
               onFreezeScenario={handleFreezeScenario}
               onDeleteScenario={handleDeleteScenario}

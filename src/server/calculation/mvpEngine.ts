@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { estimateLinesRevision } from '../../shared/variantEstimateRevision.js';
 import type { CalculationStatus, DiagnosticMessage, MissingFieldInfo } from '../../shared/contracts.js';
 import type {
   AllocationAuditItem,
@@ -516,6 +517,7 @@ export function calculateMvpScenario(
     linkedEstimate.id === scenario.estimateVersionId && linkedEstimate.projectId === scenario.projectId
     ? {
       versionId: linkedEstimate.id,
+      linesRevision: estimateLinesRevision(linkedEstimate),
       label: linkedEstimate.label,
       lines: linkedEstimate.lines.map((line) => ({
         sourceSheet: line.sourceSheet,

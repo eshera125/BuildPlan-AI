@@ -1,9 +1,9 @@
-import { useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { CheckCircle2, Compass, Copy, Lock, ShieldCheck, Trash2 } from 'lucide-react';
 import type { PaymentMode, StaffingType, TaxBasis, WorkWeekMode } from '../../shared/contracts';
 import type {
   BaselineRecord,
-  ScenarioExploreResponse,
+  ScenarioExploreRequest,
   ScenarioMode,
   ScenarioRecord,
   ScenarioVariantCandidate,
@@ -12,17 +12,30 @@ import { exploreScenario, MvpApiError } from '../../api/mvpClient';
 import { formatPct, formatRuDate, formatRub, formatTaxLabel } from '../../utils/formatters';
 import type { ScenarioSaveState } from '../../utils/scenarioSaveQueue';
 
+export type ExplorerCheck = 'scenario' | 'estimate' | 'unavailable';
+
 interface EconomicsScenariosTabProps {
   scenarios: ScenarioRecord[];
   activeScenario: ScenarioRecord;
   activeBaseline: BaselineRecord | null;
   editState: ScenarioSaveState['kind'];
+  estimateIsCurrent: boolean;
+  revisionCheck: ExplorerCheck | null;
+  onVerifyRevision: () => void;
+  onRecalculateEstimate: () => Promise<void>;
   onSelectScenario: (scenarioId: string) => void;
   onUpdateScenario: (patch: Partial<ScenarioRecord>) => void;
+  onApplyVariant: (snapshotId: string, patch: Partial<ScenarioRecord>) => Promise<void>;
   onCloneScenario: (name: string) => Promise<void>;
   onFreezeScenario: (scenarioId: string) => Promise<void>;
   onDeleteScenario: (scenarioId: string) => Promise<void>;
   onApproveBaseline: (title: string, confirmPreliminary: boolean) => Promise<void>;
+}
+
+interface ExplorerRun {
+  key: string;
+  result?: Awaited<ReturnType<typeof exploreScenario>>;
+  error?: string;
 }
 
 export function EconomicsScenariosTab({
@@ -30,8 +43,13 @@ export function EconomicsScenariosTab({
   activeScenario,
   activeBaseline,
   editState,
+  estimateIsCurrent,
+  revisionCheck,
+  onVerifyRevision,
+  onRecalculateEstimate,
   onSelectScenario,
   onUpdateScenario: editScenario,
+  onApplyVariant,
   onCloneScenario,
   onFreezeScenario,
   onDeleteScenario,
@@ -46,15 +64,35 @@ export function EconomicsScenariosTab({
   );
   const [exploreTargetMargin, setExploreTargetMargin] = useState(activeScenario.targetMarginPct);
   const [exploreWorkWeeks, setExploreWorkWeeks] = useState(false);
-  const [exploreResult, setExploreResult] = useState<ScenarioExploreResponse | null>(null);
-  const [exploring, setExploring] = useState(false);
+  const [exploration, setExploration] = useState<ExplorerRun | null>(null);
+  const [rejectedEstimateSnapshot, setRejectedEstimateSnapshot] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const snap = activeScenario.latestSnapshot;
+  const displayedSnapshotId = useRef(snap?.id);
+  useLayoutEffect(() => { displayedSnapshotId.current = snap?.id; }, [snap?.id]);
   const confirmPreliminary = !!snap && confirmedPreliminarySnapshotId === snap.id;
   const unsettled = editState !== 'ready';
   const isFrozen = activeScenario.isFrozen;
+  const exploreParams: ScenarioExploreRequest = {
+    mode: exploreMode, targetFinishDate: exploreTargetDate || null, targetMarginPct: exploreTargetMargin || null,
+    poolBounds: activeScenario.resourcePools.map(p => ({
+      poolId: p.id, minCrews: 1, maxCrews: Math.max(3, p.availableCrews + 2),
+    })),
+    allowedWorkWeeks: exploreWorkWeeks ? [5, 6, 7] : undefined, maxVariants: 64,
+  };
+  const estimateChanged = !!snap && (!estimateIsCurrent || rejectedEstimateSnapshot === snap.id);
+  const queryKey = !unsettled && !estimateChanged && snap
+    ? JSON.stringify([activeScenario.id, snap.id, exploreParams]) : null;
+  // Hide old rows in this render. Forget the request token before paint so a
+  // late completion cannot revive them, even if the user re-enters the old parameters.
+  useLayoutEffect(() => { setExploration(null); }, [queryKey]);
+  // Suspend even a delayed response while freshness is unknown. An unchanged
+  // verified revision can show its original result again, a new one cannot.
+  const currentRun = !revisionCheck && exploration?.key === queryKey ? exploration : null;
+  const exploreResult = currentRun?.result;
+  const exploring = !!currentRun && !exploreResult && !currentRun.error;
   const taxLabel = formatTaxLabel(activeScenario.taxBasis, activeScenario.vatRatePct);
   const onUpdateScenario = (patch: Partial<ScenarioRecord>) => {
     setNotice(null);
@@ -103,31 +141,25 @@ export function EconomicsScenariosTab({
   };
 
   const handleRunExplorer = async () => {
-    setExploring(true);
+    if (revisionCheck || !queryKey || !snap) return;
+    const pending = { key: queryKey };
+    setExploration(pending);
     setError(null);
     try {
-      const poolBounds = activeScenario.resourcePools.map((p) => ({
-        poolId: p.id,
-        minCrews: 1,
-        maxCrews: Math.max(3, p.availableCrews + 2),
-      }));
-      const res = await exploreScenario(activeScenario.id, {
-        mode: exploreMode,
-        targetFinishDate: exploreTargetDate || null,
-        targetMarginPct: exploreTargetMargin || null,
-        poolBounds,
-        allowedWorkWeeks: exploreWorkWeeks ? [5, 6, 7] : undefined,
-        maxVariants: 64,
-      });
-      setExploreResult(res);
+      const result = await exploreScenario(activeScenario.id, { ...exploreParams, snapshotId: snap.id });
+      if (result.snapshotId !== snap.id) throw new Error('Получены варианты для другой редакции сценария. Повторите подбор.');
+      setExploration(run => run === pending ? { ...pending, result } : run);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Ошибка перебора вариантов.');
-    } finally {
-      setExploring(false);
+      if (err instanceof MvpApiError && err.code === 'ESTIMATE_REVISION_CONFLICT' && displayedSnapshotId.current === snap.id) {
+        setRejectedEstimateSnapshot(snap.id);
+      }
+      const message = err instanceof Error ? err.message : 'Ошибка перебора вариантов.';
+      setExploration(run => run === pending ? { ...pending, error: message } : run);
     }
   };
 
-  const applyCandidate = (cand: ScenarioVariantCandidate) => {
+  const applyCandidate = async (cand: ScenarioVariantCandidate) => {
+    if (!exploreResult || exploreResult.snapshotId !== snap?.id || !exploreResult.candidates.includes(cand)) return;
     if (isFrozen) {
       setError('Сценарий зафиксирован — клонируйте его, чтобы применить новый состав бригад.');
       return;
@@ -140,12 +172,25 @@ export function EconomicsScenariosTab({
         ? { ...o, assignedCrews: cand.poolCrews[o.resourcePoolId] }
         : o,
     );
-    onUpdateScenario({
-      resourcePools: nextPools,
-      operations: nextOps,
-      workWeekDays: cand.workWeekDays ?? activeScenario.workWeekDays,
-    });
-    setNotice(`Применён состав пулов из варианта «${cand.label}» (${cand.poolSummary}).`);
+    setExploration(null);
+    setNotice(null);
+    setError(null);
+    try {
+      await onApplyVariant(exploreResult.snapshotId, {
+        resourcePools: nextPools, operations: nextOps,
+        workWeekDays: cand.workWeekDays ?? activeScenario.workWeekDays,
+      });
+      setNotice(`Применён состав пулов из варианта «${cand.label}» (${cand.poolSummary}).`);
+    } catch (err) {
+      if (err instanceof MvpApiError && err.code === 'ESTIMATE_REVISION_CONFLICT') {
+        if (displayedSnapshotId.current === exploreResult.snapshotId) setRejectedEstimateSnapshot(exploreResult.snapshotId);
+        setError('Смета изменилась, вариант не применён. Пересчитайте по текущей смете и повторите подбор.');
+        return;
+      }
+      setError(err instanceof MvpApiError && err.code === 'SNAPSHOT_CONFLICT'
+        ? 'Сценарий изменился, вариант не применён. Данные обновлены. Повторите подбор вариантов.'
+        : err instanceof Error ? err.message : 'Не удалось применить вариант.');
+    }
   };
 
   const handleApprove = async () => {
@@ -239,9 +284,9 @@ export function EconomicsScenariosTab({
           {notice}
         </div>
       )}
-      {error && (
+      {(error || currentRun?.error) && (
         <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-900">
-          {error}
+          {error || currentRun?.error}
         </div>
       )}
 
@@ -736,7 +781,7 @@ export function EconomicsScenariosTab({
             </label>
             <button
               type="button"
-              disabled={exploring || unsettled}
+              disabled={!!revisionCheck || exploring || !queryKey}
               onClick={handleRunExplorer}
               className="rounded-lg bg-blue-700 px-4 py-1.5 font-semibold text-white hover:bg-blue-800 disabled:opacity-50"
             >
@@ -745,6 +790,32 @@ export function EconomicsScenariosTab({
           </div>
         </div>
 
+        {revisionCheck && revisionCheck !== 'unavailable' && (
+          <p role="status" className="text-xs text-slate-600">
+            {revisionCheck === 'estimate' ? 'Проверяется новая редакция сметы…' : 'Проверяется сохранённая редакция сценария…'}
+          </p>
+        )}
+        {revisionCheck === 'unavailable' && (
+          <p role="status" className="text-xs text-amber-800">
+            Не удалось проверить редакцию. До проверки подбор и применение вариантов недоступны.{' '}
+            <button type="button" className="font-semibold underline" onClick={onVerifyRevision}>Повторить проверку</button>
+          </p>
+        )}
+        {estimateChanged && (
+          <div role="status" className="space-y-2 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
+            <p>Подбор недоступен: снимок не подтверждает текущую редакцию сметы. Прежние варианты применять нельзя.</p>
+            {isFrozen ? <p>Чтобы пересчитать по этой смете, клонируйте зафиксированный сценарий.</p> : (
+              <button type="button" className="font-semibold underline" disabled={unsettled} onClick={async () => {
+                setError(null);
+                setNotice(null);
+                try {
+                  await onRecalculateEstimate(); // Keep existing operations and pools; never apply old candidates.
+                  setNotice('Расчёт по смете обновлён. Повторите подбор вариантов.');
+                } catch (err) { setError(err instanceof Error ? err.message : 'Не удалось обновить расчёт по смете.'); }
+              }}>Пересчитать по текущей смете</button>
+            )}
+          </div>
+        )}
         {exploreResult && (
           <div className="space-y-3">
             <div className="text-xs text-slate-600">

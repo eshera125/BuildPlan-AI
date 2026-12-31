@@ -1,4 +1,5 @@
 import type { ApiErrorResponse, SupplyMode, TaxBasis } from '../shared/contracts';
+import { estimateLinesRevision } from '../shared/variantEstimateRevision';
 import type {
   AiClassificationResponse,
   AiStructureSuggestionResponse,
@@ -62,7 +63,7 @@ export async function fetchProjectWorkspace(
   signal?: AbortSignal,
 ): Promise<ProjectWorkspaceResponse> {
   const res = await fetch(`/api/v1/mvp/projects/${encodeURIComponent(projectId)}/workspace`, {
-    signal,
+    signal, cache: 'no-store', // A revision check must reach the local server.
   });
   return parseJson<ProjectWorkspaceResponse>(res);
 }
@@ -164,6 +165,31 @@ export async function confirmEstimateImport(
   return parseJson(res);
 }
 
+// One channel per window; keep its original estimate channel name for already
+// open clients. Send only revision hints, never draft values or results.
+export type WorkspaceChange = { projectId: string } & (
+  { versionId: string; revision: string } | { scenarioId: string; snapshotId: string | null; isFrozen: boolean }
+);
+let workspaceChanges: BroadcastChannel | undefined;
+export function workspaceChangeChannel() {
+  try {
+    if (typeof BroadcastChannel !== 'undefined') return workspaceChanges ??= new BroadcastChannel('buildplan-estimate-lines');
+  } catch { /* Optional; the server always checks the revision. */ }
+  return null;
+}
+
+function announceChange(change: WorkspaceChange) {
+  try { workspaceChangeChannel()?.postMessage(change); }
+  catch { /* A committed write is still successful; other windows also check on focus. */ }
+}
+
+async function readSavedScenario(response: Response): Promise<ScenarioRecord> {
+  const saved = await parseJson<ScenarioRecord>(response);
+  announceChange({ projectId: saved.projectId, scenarioId: saved.id,
+    snapshotId: saved.latestSnapshot?.id ?? null, isFrozen: saved.isFrozen });
+  return saved;
+}
+
 export async function updateDraftEstimateLines(
   versionId: string,
   lines: EstimateLine[],
@@ -176,7 +202,9 @@ export async function updateDraftEstimateLines(
       body: JSON.stringify({ lines }),
     },
   );
-  return parseJson(res);
+  const saved = await parseJson<EstimateVersion>(res);
+  announceChange({ projectId: saved.projectId, versionId: saved.id, revision: estimateLinesRevision(saved) });
+  return saved;
 }
 
 export async function confirmEstimateVersion(versionId: string): Promise<EstimateVersion> {
@@ -288,7 +316,7 @@ export async function createScenario(
 
 export async function updateScenario(
   scenarioId: string,
-  scenario: Partial<ScenarioRecord> & { requestSeq?: number; editorSessionId?: string },
+  scenario: Partial<ScenarioRecord> & { requestSeq?: number; editorSessionId?: string; snapshotId?: string },
   signal?: AbortSignal,
 ): Promise<ScenarioRecord> {
   const res = await fetch(`/api/v1/mvp/scenarios/${encodeURIComponent(scenarioId)}`, {
@@ -297,14 +325,14 @@ export async function updateScenario(
     body: JSON.stringify(scenario),
     signal,
   });
-  return parseJson(res);
+  return readSavedScenario(res);
 }
 
 export async function freezeScenario(scenarioId: string): Promise<ScenarioRecord> {
   const res = await fetch(`/api/v1/mvp/scenarios/${encodeURIComponent(scenarioId)}/freeze`, {
     method: 'POST',
   });
-  return parseJson(res);
+  return readSavedScenario(res);
 }
 
 export async function generateScenarioFromEstimate(
@@ -319,7 +347,7 @@ export async function generateScenarioFromEstimate(
       body: JSON.stringify({ estimateVersionId }),
     },
   );
-  return parseJson(res);
+  return readSavedScenario(res);
 }
 
 export async function deleteScenario(scenarioId: string): Promise<void> {
@@ -331,8 +359,8 @@ export async function deleteScenario(scenarioId: string): Promise<void> {
 
 export async function exploreScenario(
   scenarioId: string,
-  payload: ScenarioExploreRequest,
-): Promise<ScenarioExploreResponse> {
+  payload: ScenarioExploreRequest & { snapshotId: string },
+): Promise<ScenarioExploreResponse & { snapshotId: string }> {
   const res = await fetch(`/api/v1/mvp/scenarios/${encodeURIComponent(scenarioId)}/explore`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },

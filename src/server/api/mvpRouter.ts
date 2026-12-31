@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import zlib from 'node:zlib';
 import express from 'express';
 import multer from 'multer';
@@ -29,6 +30,7 @@ import {
 } from '../ai/openRouterAdapter.js';
 import { parseStrictDecimal } from '../calculation/decimalUtils.js';
 import { scheduleExportIssue } from '../../shared/exportAvailability.js';
+import { variantEstimateIsCurrent } from '../../shared/variantEstimateRevision.js';
 import { normalizeUnitKey } from '../calculation/estimateFinance.js';
 import { calculateMvpScenario, MVP_ENGINE_VERSION } from '../calculation/mvpEngine.js';
 import {
@@ -161,6 +163,7 @@ const priceAdjustmentSchema = z.object({
 });
 
 const scenarioExploreSchema = z.object({
+  snapshotId: z.string().min(1).max(120).optional(),
   mode: z.enum(['fixed_resources', 'fixed_deadline', 'fixed_budget']),
   targetFinishDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
   targetMarginPct: z.string().nullable().optional(),
@@ -178,6 +181,31 @@ const scenarioExploreSchema = z.object({
     .optional(),
   maxVariants: z.number().int().min(1).max(120).optional(),
 });
+
+// Ordinary edits and read-only legacy searches need no precondition. A search
+// from a preview and the subsequent candidate write both pin that preview.
+function matchesVariantSnapshot(
+  res: express.Response, scenario: ScenarioRecord, snapshotId: unknown, estimate: EstimateVersion | null,
+): boolean {
+  if (snapshotId === undefined) return true;
+  if (typeof snapshotId !== 'string' || !snapshotId.trim() || snapshotId.length > 120) {
+    res.status(422).json({ code: 'VALIDATION_ERROR', message: 'Некорректный ID снимка для подбора вариантов.' });
+    return false;
+  }
+  if (snapshotId === scenario.latestSnapshot?.id) {
+    if (variantEstimateIsCurrent(scenario, estimate)) return true;
+    res.status(409).json({
+      code: 'ESTIMATE_REVISION_CONFLICT', requestedSnapshotId: snapshotId, currentSnapshotId: snapshotId,
+      message: 'Редакция связанной сметы не совпадает с расчётом. Пересчитайте сценарий по текущей смете и повторите подбор.',
+    });
+    return false;
+  }
+  res.status(409).json({
+    code: 'SNAPSHOT_CONFLICT', requestedSnapshotId: snapshotId, currentSnapshotId: scenario.latestSnapshot?.id ?? null,
+    message: 'Снимок сценария изменился. Обновите страницу и заново выполните подбор вариантов.',
+  });
+  return false;
+}
 
 const exportRequestSchema = z.object({
   mode: z.enum(['contract', 'production', 'economics', 'normalized_estimate']),
@@ -688,9 +716,13 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
       res.status(422).json({ code: 'INVALID_LINES', message: 'Ожидается массив строк сметы.' });
       return;
     }
-    version.lines = body.lines;
-    version.reconciliation = computeEstimateReconciliation(version.lines);
-    store.persist();
+    const reconciliation = computeEstimateReconciliation(body.lines);
+    if (!isDeepStrictEqual(version.lines, body.lines) || !isDeepStrictEqual(version.reconciliation, reconciliation)) {
+      version.lines = body.lines;
+      version.reconciliation = reconciliation;
+      version.linesRevision = crypto.randomUUID();
+      store.persist();
+    }
     res.json(version);
   });
 
@@ -1109,7 +1141,11 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
       return;
     }
 
-    const body = req.body as Partial<ScenarioRecord> & { requestSeq?: number; editorSessionId?: string };
+    const body = req.body as Partial<ScenarioRecord> & { requestSeq?: number; editorSessionId?: string; snapshotId?: string };
+    const ev = existing.estimateVersionId
+      ? db.estimateVersions.find(e => e.id === existing.estimateVersionId && e.projectId === existing.projectId) ?? null
+      : null;
+    if (!matchesVariantSnapshot(res, existing, body.snapshotId, ev)) return;
     if (body.editorSessionId !== undefined && (
       typeof body.editorSessionId !== 'string' || body.editorSessionId.length === 0 ||
       body.editorSessionId.length > 120 || !Number.isSafeInteger(body.requestSeq) || body.requestSeq! < 1
@@ -1157,12 +1193,6 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
       dependencies: Array.isArray(body.dependencies) ? body.dependencies : existing.dependencies,
       updatedAt: new Date().toISOString(),
     };
-
-    const ev = updated.estimateVersionId
-      ? db.estimateVersions.find(
-          (e) => e.id === updated.estimateVersionId && e.projectId === updated.projectId,
-        ) ?? null
-      : null;
 
     updated.latestSnapshot = calculateMvpScenario(updated, {
       requestSeq: typeof body.requestSeq === 'number' ? body.requestSeq : null,
@@ -1323,8 +1353,11 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
           (e) => e.id === scenario.estimateVersionId && e.projectId === scenario.projectId,
         ) ?? null
       : null;
+    if (!matchesVariantSnapshot(res, scenario, parsed.data.snapshotId, ev)) return;
     const result = exploreScenarioVariants(scenario, parsed.data, { estimateVersion: ev });
-    res.json(result);
+    // Legacy, unpinned reads may explore the live draft, but cannot claim the
+    // saved snapshot id unless the actual estimate inputs agree.
+    res.json({ ...result, snapshotId: variantEstimateIsCurrent(scenario, ev) ? scenario.latestSnapshot!.id : null });
   });
 
   // P4: Approve Immutable Baseline from Scenario Snapshot

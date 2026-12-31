@@ -197,6 +197,8 @@ export interface EstimateVersionDiff {
 
 export interface EstimateVersion {
   id: string;
+  /** Replaced when draft lines or reconciliation change; version id itself is stable. */
+  linesRevision?: string;
   projectId: string;
   parentVersionId: string | null;
   sourceFileId: string | null;
@@ -591,6 +593,8 @@ export interface AllocationAuditItem {
 /** Immutable projection of the linked estimate, sufficient to render normalized XLSX. */
 export interface NormalizedEstimateSnapshot {
   versionId: string;
+  /** Absence in an older snapshot is not proof of matching calculation inputs. */
+  linesRevision?: string;
   label: string;
   lines: Array<Pick<EstimateLine,
     'sourceSheet' | 'sourceRow' | 'code' | 'section' | 'rowType' | 'description' |
