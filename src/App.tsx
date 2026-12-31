@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   BarChart3,
   BookOpen,
@@ -28,6 +28,7 @@ import {
   freezeScenario,
   generateScenarioFromEstimate,
   patchProject,
+  rememberOpenedProject,
   saveCatalog,
   saveOpenRouterSettings,
   updateScenario,
@@ -41,6 +42,7 @@ import { OverviewTab } from './components/mvp/OverviewTab';
 import { ProjectsTab } from './components/mvp/ProjectsTab';
 import { ScheduleTab } from './components/mvp/ScheduleTab';
 import { SettingsTab } from './components/mvp/SettingsTab';
+import { ScenarioSaveQueue, type ScenarioSaveState } from './utils/scenarioSaveQueue';
 
 type NavTab =
   | 'overview'
@@ -69,7 +71,9 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<NavTab>('overview');
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
-  const [workspace, setWorkspace] = useState<ProjectWorkspaceResponse | null>(null);
+  const [loadedWorkspace, setWorkspace] = useState<ProjectWorkspaceResponse | null>(null);
+  // The selector is the authority for what can be displayed or exported.
+  const workspace = loadedWorkspace?.project.id === activeProjectId ? loadedWorkspace : null;
   const [catalog, setCatalog] = useState<CatalogState | null>(null);
   const [importProfiles, setImportProfiles] = useState<ImportProfile[]>([]);
   const [openRouterSettings, setOpenRouterSettings] = useState<OpenRouterPublicSettings | null>(null);
@@ -79,21 +83,71 @@ export default function App() {
 
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [isCalculating, setIsCalculating] = useState(false);
-
-  const reqSeqRef = useRef(0);
-  const latestAppliedSeqRef = useRef(0);
-  const calcTimerRef = useRef<number | null>(null);
-  const calcAbortRef = useRef<AbortController | null>(null);
-
-  const loadWorkspace = useCallback(async (projectId: string) => {
-    const ws = await fetchProjectWorkspace(projectId);
-    setWorkspace(ws);
+  const [saveState, setSaveState] = useState<ScenarioSaveState>({ kind: 'ready' });
+  const [savedRevision, setSavedRevision] = useState<string | null>(null);
+  const [transitionMessage, setTransitionMessage] = useState<string | null>(null);
+  const transition = useRef(false);
+  const view = useRef(0);
+  const selectedProject = useRef<string | null>(null);
+  const selectProjectId = useCallback((id: string | null) => {
+    selectedProject.current = id;
+    setActiveProjectId(id);
   }, []);
+  const ownsView = useCallback((id: string, generation: number) =>
+    selectedProject.current === id && view.current === generation, []);
+  const read = useRef<AbortController | null>(null);
+  const acknowledged = useRef(0);
+  const selectionWrite = useRef<Promise<void>>(Promise.resolve());
+  const projectSelectionWrite = useRef<Promise<void>>(Promise.resolve());
+  const rememberSelection = (projectId: string, generation: number) => {
+    // Serialize writes, rather than aborting an HTTP request that the server
+    // may already have accepted. A queued obsolete selection is skipped.
+    const next = projectSelectionWrite.current.then(async () => {
+      if (ownsView(projectId, generation)) await rememberOpenedProject(projectId);
+    });
+    projectSelectionWrite.current = next.catch(() => {});
+    return next;
+  };
+  const [writer] = useState(() => new ScenarioSaveQueue(updateScenario, setSaveState, (saved) => {
+    ++acknowledged.current;
+    setSavedRevision(saved.latestSnapshot?.id ?? null);
+    setWorkspace(prev => prev?.project.id === saved.projectId
+      ? { ...prev, scenarios: prev.scenarios.map(s => s.id === saved.id ? saved : s) }
+      : prev);
+  }));
+  const changeView = useCallback(() => {
+    ++view.current;
+    read.current?.abort();
+    writer.cancel();
+    setSavedRevision(null);
+    return view.current;
+  }, [writer]);
+
+  const loadWorkspace = useCallback(async (projectId: string, generation: number) => {
+    if (!ownsView(projectId, generation)) return false;
+    read.current?.abort();
+    const controller = new AbortController();
+    read.current = controller;
+    const revision = acknowledged.current;
+    try {
+      const ws = await fetchProjectWorkspace(projectId, controller.signal);
+      if (controller.signal.aborted || !ownsView(projectId, generation)) return false;
+      if (ws.project.id !== projectId) throw new Error('Получены данные другого объекта. Откройте выбранный объект ещё раз.');
+      // A read started before a newer PUT acknowledgement must not restore its older snapshot.
+      if (revision !== acknowledged.current) return false;
+      setWorkspace(ws);
+      return true;
+    } catch (err) {
+      if (controller.signal.aborted || !ownsView(projectId, generation)) return false;
+      throw err;
+    }
+  }, [ownsView]);
 
   const refreshAll = useCallback(
-    async (preferredProjectId?: string) => {
+    async (generation: number) => {
+      if (generation !== view.current) return;
       const boot = await fetchMvpBootstrap();
+      if (generation !== view.current) return;
       setProjects(boot.projects);
       setCatalog(boot.catalog);
       setImportProfiles(boot.importProfiles);
@@ -102,22 +156,26 @@ export default function App() {
       setStorageMode(boot.storageMode);
       setRuntimeEnvironment(boot.runtimeEnvironment ?? 'local');
 
-      const targetId = preferredProjectId ?? activeProjectId ?? boot.activeProjectId;
+      const current = selectedProject.current;
+      const targetId = boot.projects.some(p => p.id === current) ? current : boot.activeProjectId;
+      selectProjectId(targetId);
       if (targetId) {
-        setActiveProjectId(targetId);
-        await loadWorkspace(targetId);
+        await loadWorkspace(targetId, generation);
       } else {
         setWorkspace(null);
       }
     },
-    [activeProjectId, loadWorkspace],
+    [loadWorkspace, selectProjectId],
   );
 
   useEffect(() => {
+    const generation = view.current;
+    const controller = new AbortController();
     setLoading(true);
     setLoadError(null);
-    fetchMvpBootstrap()
+    fetchMvpBootstrap(controller.signal)
       .then(async (boot) => {
+        if (controller.signal.aborted || generation !== view.current) return;
         setProjects(boot.projects);
         setCatalog(boot.catalog);
         setImportProfiles(boot.importProfiles);
@@ -126,18 +184,24 @@ export default function App() {
         setStorageMode(boot.storageMode);
         setRuntimeEnvironment(boot.runtimeEnvironment ?? 'local');
         if (boot.activeProjectId) {
-          setActiveProjectId(boot.activeProjectId);
-          const ws = await fetchProjectWorkspace(boot.activeProjectId);
-          setWorkspace(ws);
+          selectProjectId(boot.activeProjectId);
+          await loadWorkspace(boot.activeProjectId, generation);
         }
       })
       .catch((err) => {
+        if (controller.signal.aborted || generation !== view.current) return;
         setLoadError(err instanceof Error ? err.message : 'Ошибка загрузки рабочего пространства.');
       })
-      .finally(() => setLoading(false));
-  }, []);
+      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    return () => { controller.abort(); changeView(); };
+  }, [loadWorkspace, changeView, selectProjectId]);
 
-  const activeScenario = useMemo(() => {
+  // Capture origin *when rendering the action*, not when an old promise calls
+  // back. This distinguishes even A -> B -> A and switches of scenario in A.
+  const renderedView = view.current;
+  const isCurrentWorkspace = () => !transition.current && !!workspace && ownsView(workspace.project.id, renderedView);
+
+  const persistedScenario = useMemo(() => {
     if (!workspace) return null;
     return (
       workspace.scenarios.find((s) => s.id === workspace.project.activeScenarioId) ??
@@ -145,6 +209,15 @@ export default function App() {
       null
     );
   }, [workspace]);
+  // Never mix optimistic inputs with old confirmed totals or an old success label.
+  const activeEdit = !persistedScenario?.isFrozen && saveState.kind !== 'ready' && saveState.draft.id === persistedScenario?.id
+    && saveState.draft.projectId === workspace?.project.id ? saveState : null;
+  const activeScenario = activeEdit?.draft ?? persistedScenario;
+  useLayoutEffect(() => {
+    // A restore or server-side selection change can replace the active record
+    // without going through either local switcher.
+    if (saveState.kind !== 'ready' && !activeEdit) writer.cancel();
+  }, [saveState, activeEdit, writer]);
 
   const activeEstimate = useMemo(() => {
     if (!workspace) return null;
@@ -164,128 +237,151 @@ export default function App() {
     );
   }, [workspace]);
 
-  // Optimistic local state + debounced server recalculation with requestSeq stale-response protection (U02)
-  const handleUpdateScenario = useCallback(
-    (patch: Partial<ScenarioRecord>) => {
-      if (!activeScenario) return;
-      const merged: ScenarioRecord = { ...activeScenario, ...patch };
-      setWorkspace((prev) => {
-        if (!prev) return prev;
-        return {
-          ...prev,
-          scenarios: prev.scenarios.map((s) => (s.id === merged.id ? merged : s)),
-        };
-      });
-
-      if (calcTimerRef.current) window.clearTimeout(calcTimerRef.current);
-      calcTimerRef.current = window.setTimeout(() => {
-        calcAbortRef.current?.abort();
-        const controller = new AbortController();
-        calcAbortRef.current = controller;
-
-        const seq = reqSeqRef.current + 1;
-        reqSeqRef.current = seq;
-        setIsCalculating(true);
-
-        updateScenario(merged.id, { ...merged, requestSeq: seq }, controller.signal)
-          .then((saved) => {
-            if (seq < latestAppliedSeqRef.current) return;
-            latestAppliedSeqRef.current = seq;
-            setWorkspace((prev) => {
-              if (!prev) return prev;
-              return {
-                ...prev,
-                scenarios: prev.scenarios.map((s) => (s.id === saved.id ? saved : s)),
-              };
-            });
-          })
-          .catch((err) => {
-            if (err instanceof DOMException && err.name === 'AbortError') return;
-          })
-          .finally(() => {
-            if (seq === reqSeqRef.current) setIsCalculating(false);
-          });
-      }, 140);
-    },
-    [activeScenario],
-  );
+  const handleUpdateScenario = (patch: Partial<ScenarioRecord>) => {
+    if (isCurrentWorkspace() && persistedScenario && !persistedScenario.isFrozen) writer.edit(persistedScenario, patch);
+  };
 
   const handleSelectProject = async (projectId: string) => {
-    setActiveProjectId(projectId);
-    await loadWorkspace(projectId);
+    if (transition.current) return;
+    const sameProject = projectId === activeProjectId && workspace?.project.id === projectId;
+    const generation = sameProject ? view.current : changeView();
+    if (!sameProject) setWorkspace(null); // Do not show the former object's controls during selection.
+    selectProjectId(projectId);
     setActiveTab('overview');
+    try {
+      await rememberSelection(projectId, generation);
+      await loadWorkspace(projectId, generation);
+    }
+    catch (err) {
+      if (generation === view.current) setLoadError(err instanceof Error ? err.message : 'Не удалось открыть объект.');
+    }
   };
 
   const handleCreateProject = async (payload: Parameters<typeof createProject>[0]) => {
+    const generation = view.current;
     const res = await createProject(payload);
-    await refreshAll(res.project.id);
-    setActiveTab('estimate');
+    if (generation !== view.current) return;
+    const next = changeView();
+    setWorkspace(null);
+    selectProjectId(res.project.id);
+    await rememberSelection(res.project.id, next);
+    await refreshAll(next);
+    if (next === view.current) setActiveTab('estimate');
   };
 
   const handleToggleArchive = async (project: ProjectRecord) => {
+    const generation = view.current;
     await patchProject(project.id, { archived: !project.archived });
-    await refreshAll();
+    await refreshAll(generation);
   };
 
   const handleSelectEstimateVersion = async (versionId: string) => {
-    if (!workspace) return;
+    if (!workspace || !isCurrentWorkspace()) return;
     await patchProject(workspace.project.id, { activeEstimateVersionId: versionId });
-    await loadWorkspace(workspace.project.id);
+    await loadWorkspace(workspace.project.id, renderedView);
+  };
+
+  // Mutations which may replace/freeze the active editor must own the workspace
+  // from the initiating click until the authoritative workspace has arrived.
+  // The ref guards callbacks even before React has rendered the disabled form.
+  const runScenarioTransition = async (
+    message: string, mutate: () => Promise<unknown>,
+    options: { discardEdit?: boolean; targetTab?: NavTab } = {},
+  ) => {
+    if (!workspace || !isCurrentWorkspace()) throw new Error('Дождитесь обновления сценария.');
+    if (!options.discardEdit && !writer.isReady()) throw new Error('Сначала сохраните изменения сценария.');
+    const projectId = workspace.project.id;
+    transition.current = true;
+    setTransitionMessage(message);
+    const generation = changeView();
+    try {
+      let mutationError: unknown;
+      try { await mutate(); } catch (error) { mutationError = error; }
+      // Even if the request failed, the server may have committed it before
+      // the connection closed. Never unlock against an unverified old editor.
+      try {
+        if (!await loadWorkspace(projectId, generation)) throw new Error('Рабочее пространство изменилось.');
+      } catch (error) {
+        setLoadError(error instanceof Error ? error.message : 'Не удалось обновить рабочее пространство.');
+        throw error;
+      }
+      if (mutationError) throw mutationError;
+      if (options.targetTab && generation === view.current) setActiveTab(options.targetTab);
+    } finally {
+      transition.current = false;
+      setTransitionMessage(null);
+    }
   };
 
   const handleSelectScenario = async (scenarioId: string) => {
-    if (!workspace) return;
-    await patchProject(workspace.project.id, { activeScenarioId: scenarioId });
-    await loadWorkspace(workspace.project.id);
+    if (!workspace || !isCurrentWorkspace() || persistedScenario?.id === scenarioId) return;
+    const projectId = workspace.project.id;
+    try {
+      await runScenarioTransition('Открывается сценарий…', async () => {
+        // Persist selection before showing editable inputs for the new scenario.
+        const selecting = selectionWrite.current.then(async () => {
+          await patchProject(projectId, { activeScenarioId: scenarioId });
+        });
+        selectionWrite.current = selecting.catch(() => {});
+        await selecting;
+      }, { discardEdit: true });
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Не удалось выбрать сценарий.');
+    }
   };
 
   const handleGenerateScenarioOps = async (
     versionId: string,
     targetTab: NavTab = 'operations',
   ) => {
-    if (!workspace) return;
-    if (activeScenario && !activeScenario.isFrozen) {
-      await generateScenarioFromEstimate(activeScenario.id, versionId);
-    } else {
-      await createScenario(workspace.project.id, {
-        name: 'Сценарий по смете',
-        estimateVersionId: versionId,
-        generateFromEstimate: true,
-      });
-    }
-    await loadWorkspace(workspace.project.id);
-    setActiveTab(targetTab);
+    if (!workspace || !isCurrentWorkspace()) return;
+    await runScenarioTransition('Формируются операции…', async () => {
+      if (activeScenario && !activeScenario.isFrozen) {
+        await generateScenarioFromEstimate(activeScenario.id, versionId);
+      } else {
+        await createScenario(workspace.project.id, {
+          name: 'Сценарий по смете',
+          estimateVersionId: versionId,
+          generateFromEstimate: true,
+        });
+      }
+    }, { targetTab });
   };
 
   const handleCloneScenario = async (name: string) => {
-    if (!workspace || !activeScenario) return;
-    await createScenario(workspace.project.id, {
+    if (!workspace || !activeScenario) throw new Error('Сценарий недоступен.');
+    await runScenarioTransition('Создаётся и открывается копия сценария…', () => createScenario(workspace.project.id, {
       name,
       cloneFromScenarioId: activeScenario.id,
-    });
-    await loadWorkspace(workspace.project.id);
+    }));
   };
 
   const handleFreezeScenario = async (scenarioId: string) => {
-    if (!workspace) return;
-    await freezeScenario(scenarioId);
-    await loadWorkspace(workspace.project.id);
+    await runScenarioTransition('Фиксируется сценарий…', () => freezeScenario(scenarioId));
   };
 
   const handleDeleteScenario = async (scenarioId: string) => {
-    if (!workspace) return;
-    await deleteScenario(scenarioId);
-    await loadWorkspace(workspace.project.id);
+    await runScenarioTransition('Удаляется сценарий…', () => deleteScenario(scenarioId));
   };
 
   const handleApproveBaseline = async (title: string, confirmPreliminary: boolean) => {
-    if (!workspace || !activeScenario) return;
-    await approveProjectBaseline(workspace.project.id, {
+    if (!workspace || !activeScenario?.latestSnapshot) throw new Error('Снимок сценария недоступен.');
+    await runScenarioTransition('Утверждается базовый план…', () => approveProjectBaseline(workspace.project.id, {
       scenarioId: activeScenario.id,
+      snapshotId: activeScenario.latestSnapshot!.id,
       title,
       confirmPreliminary,
-    });
-    await loadWorkspace(workspace.project.id);
+    }));
+  };
+
+  // An immutable baseline can be downloaded even during a failed scenario edit.
+  // Refresh only its artifact list; do not throw away the draft or clear its error.
+  const handleExportCompleted = async () => {
+    if (!workspace || !isCurrentWorkspace()) return;
+    const projectId = workspace.project.id;
+    const ws = await fetchProjectWorkspace(projectId);
+    if (!isCurrentWorkspace() || ws.project.id !== projectId) return;
+    setWorkspace(prev => prev?.project.id === projectId ? { ...prev, exports: ws.exports } : prev);
   };
 
   const handleSaveCatalog = async (next: CatalogState) => {
@@ -338,16 +434,17 @@ export default function App() {
         <div className="border-b border-slate-100 p-4">
           <label className="block text-[11px] font-medium text-slate-500">Активный объект</label>
           <select
+            disabled={!!transitionMessage}
             value={activeProjectId ?? ''}
             onChange={(e) => void handleSelectProject(e.target.value)}
             className="mt-1 w-full truncate rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-semibold text-slate-900 focus:border-blue-600 focus:bg-white focus:outline-none"
           >
             {projects
-              .filter((p) => !p.archived)
+              .filter((p) => !p.archived || p.id === activeProjectId)
               .map((p) => (
                 <option key={p.id} value={p.id}>
                   {p.code ? `${p.code} — ` : ''}
-                  {p.name}
+                  {p.name}{p.archived ? ' (архив)' : ''}
                 </option>
               ))}
           </select>
@@ -362,6 +459,7 @@ export default function App() {
               <button
                 key={item.id}
                 type="button"
+                disabled={!!transitionMessage}
                 onClick={() => setActiveTab(item.id)}
                 className={`flex w-full items-center gap-3 rounded-lg px-3 py-2 text-left text-sm font-medium transition-colors whitespace-nowrap ${
                   isActive
@@ -401,8 +499,12 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-3 shrink-0">
+            {!transitionMessage && !persistedScenario?.isFrozen && !activeEdit && savedRevision && savedRevision === persistedScenario?.latestSnapshot?.id && (
+              <span role="status" className="text-xs font-medium text-emerald-700">Изменения сохранены</span>
+            )}
             <button
               type="button"
+              disabled={!!transitionMessage}
               onClick={() => setActiveTab(activeTab === 'export' ? 'schedule' : 'export')}
               className="whitespace-nowrap rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-800"
             >
@@ -417,6 +519,7 @@ export default function App() {
             <button
               key={item.id}
               type="button"
+              disabled={!!transitionMessage}
               onClick={() => setActiveTab(item.id)}
               className={`whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-medium ${
                 activeTab === item.id ? 'bg-slate-900 text-white' : 'text-slate-600'
@@ -427,7 +530,26 @@ export default function App() {
           ))}
         </div>
 
+        {activeEdit && (
+          <div
+            role={activeEdit.kind === 'error' ? 'alert' : 'status'}
+            className={`sticky top-14 z-10 border-b px-6 py-2 text-sm ${activeEdit.kind === 'error'
+              ? 'border-rose-200 bg-rose-50 text-rose-900' : 'border-blue-200 bg-blue-50 text-blue-900'}`}
+          >
+            {activeEdit.kind === 'pending' ? 'Пересчитывается…' : (
+              <>Не сохранено: {activeEdit.message}{' '}
+                <button type="button" className="ml-2 underline" onClick={() => writer.retry()}>Повторить сохранение</button>
+              </>
+            )}
+          </div>
+        )}
+        {transitionMessage && (
+          <div role="status" className="sticky top-14 z-10 border-b border-blue-200 bg-blue-50 px-6 py-2 text-sm text-blue-900">
+            {transitionMessage} Редактирование временно недоступно.
+          </div>
+        )}
         <main className="mx-auto w-full max-w-[1360px] flex-1 px-6 py-8">
+          <fieldset disabled={!!transitionMessage} aria-busy={!!transitionMessage} className="min-w-0 border-0 p-0 disabled:[&_button]:cursor-not-allowed disabled:[&_input]:cursor-not-allowed">
           {activeTab === 'overview' && workspace && (
             <OverviewTab
               project={workspace.project}
@@ -450,22 +572,25 @@ export default function App() {
 
           {activeTab === 'estimate' && workspace && catalog && openRouterSettings && (
             <EstimateTab
+              key={workspace.project.id}
               project={workspace.project}
               estimateVersions={workspace.estimateVersions}
               activeVersionId={workspace.project.activeEstimateVersionId}
               catalog={catalog}
               importProfiles={importProfiles}
               openRouterSettings={openRouterSettings}
-              onSelectVersion={(vid) => void handleSelectEstimateVersion(vid)}
-              onWorkspaceChanged={() => refreshAll(workspace.project.id)}
+              onSelectVersion={handleSelectEstimateVersion}
+              onWorkspaceChanged={() => isCurrentWorkspace() ? refreshAll(renderedView) : Promise.resolve()}
               onGenerateScenarioOps={handleGenerateScenarioOps}
             />
           )}
 
           {activeTab === 'operations' && activeScenario && (
             <OperationsTab
+              key={activeScenario.id}
               scenario={activeScenario}
               onUpdateScenario={handleUpdateScenario}
+              onCloneScenario={handleCloneScenario}
             />
           )}
 
@@ -479,10 +604,11 @@ export default function App() {
 
           {activeTab === 'economics' && workspace && activeScenario && (
             <EconomicsScenariosTab
+              key={activeScenario.id}
               scenarios={workspace.scenarios}
               activeScenario={activeScenario}
               activeBaseline={activeBaseline}
-              isCalculating={isCalculating}
+              editState={activeEdit?.kind ?? 'ready'}
               onSelectScenario={(sid) => void handleSelectScenario(sid)}
               onUpdateScenario={handleUpdateScenario}
               onCloneScenario={handleCloneScenario}
@@ -494,11 +620,17 @@ export default function App() {
 
           {activeTab === 'export' && workspace && (
             <ExportTab
+              key={`${workspace.project.id}/${activeScenario?.id ?? ''}`}
               project={workspace.project}
               activeScenario={activeScenario}
               activeBaseline={activeBaseline}
               exportsHistory={workspace.exports}
-              onExportCompleted={() => loadWorkspace(workspace.project.id)}
+              editState={activeEdit?.kind ?? 'ready'}
+              isCurrentView={isCurrentWorkspace}
+              onRefreshPreview={async () => {
+                if (!await loadWorkspace(workspace.project.id, renderedView)) throw new Error('Предпросмотр изменился. Обновите его ещё раз.');
+              }}
+              onExportCompleted={handleExportCompleted}
             />
           )}
 
@@ -510,9 +642,10 @@ export default function App() {
               runtimeEnvironment={runtimeEnvironment}
               engineVersion={engineVersion}
               onSaveSettings={handleSaveOpenRouter}
-              onStorageRestored={() => refreshAll()}
+              onStorageRestored={() => refreshAll(renderedView)}
             />
           )}
+          </fieldset>
         </main>
       </div>
     </div>

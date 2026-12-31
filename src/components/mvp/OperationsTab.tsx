@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import Decimal from 'decimal.js';
-import { GitBranch, Layers, Milestone as MilestoneIcon, Plus, Split, Trash2 } from 'lucide-react';
+import { Copy, GitBranch, Layers, Milestone as MilestoneIcon, Plus, Split, Trash2 } from 'lucide-react';
 import type { PaymentMode, SupplyMode } from '../../shared/contracts';
 import type {
   Milestone,
@@ -14,9 +14,29 @@ import { formatRuDate, formatRub } from '../../utils/formatters';
 interface OperationsTabProps {
   scenario: ScenarioRecord;
   onUpdateScenario: (patch: Partial<ScenarioRecord>) => void;
+  onCloneScenario: (name: string) => Promise<void>;
 }
 
-export function OperationsTab({ scenario, onUpdateScenario }: OperationsTabProps) {
+export function OperationsTab({ scenario, onUpdateScenario: editScenario, onCloneScenario }: OperationsTabProps) {
+  const isFrozen = scenario.isFrozen;
+  const [cloning, setCloning] = useState(false);
+  const [cloneError, setCloneError] = useState<string | null>(null);
+
+  const onUpdateScenario = (patch: Partial<ScenarioRecord>) => {
+    if (!isFrozen) editScenario(patch);
+  };
+
+  const cloneScenario = async () => {
+    setCloning(true);
+    setCloneError(null);
+    try {
+      await onCloneScenario(`${scenario.name} (копия)`);
+    } catch (error) {
+      setCloneError(error instanceof Error ? error.message : 'Не удалось создать копию сценария.');
+    } finally {
+      setCloning(false);
+    }
+  };
   const [subView, setSubView] = useState<'operations' | 'dependencies' | 'fronts'>('operations');
   const [newPredId, setNewPredId] = useState(scenario.operations[0]?.id ?? '');
   const [newSuccId, setNewSuccId] = useState(scenario.operations[1]?.id ?? '');
@@ -191,7 +211,7 @@ export function OperationsTab({ scenario, onUpdateScenario }: OperationsTabProps
   };
 
   const addFront = () => {
-    if (!newFrontName.trim()) return;
+    if (isFrozen || !newFrontName.trim()) return;
     const f: WorkFront = {
       id: `fr_${Date.now().toString(36)}`,
       code: `Ф-${scenario.fronts.length + 1}`,
@@ -206,7 +226,7 @@ export function OperationsTab({ scenario, onUpdateScenario }: OperationsTabProps
   };
 
   const addMilestone = () => {
-    if (!newMsName.trim() || !newMsDate) return;
+    if (isFrozen || !newMsName.trim() || !newMsDate) return;
     const ms: Milestone = {
       id: `ms_${Date.now().toString(36)}`,
       name: newMsName.trim(),
@@ -263,6 +283,26 @@ export function OperationsTab({ scenario, onUpdateScenario }: OperationsTabProps
         </div>
       </div>
 
+      {isFrozen && (
+        <div className="space-y-2 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <span>
+              <strong>Сценарий зафиксирован (только чтение).</strong> Создайте копию, чтобы изменить работы, фронты, связи или вехи.
+            </span>
+            <button
+              type="button"
+              disabled={cloning}
+              onClick={() => void cloneScenario()}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-40"
+            >
+              <Copy className="h-3.5 w-3.5" />
+              {cloning ? 'Создаётся копия…' : 'Клонировать сценарий'}
+            </button>
+          </div>
+          {cloneError && <p role="alert" className="text-rose-900">{cloneError}</p>}
+        </div>
+      )}
+
       {/* Diagnostic banner for cycle / invalid errors */}
       {snap && snap.diagnostics.some((d) => d.severity === 'error') && (
         <div className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-xs text-rose-900">
@@ -276,6 +316,11 @@ export function OperationsTab({ scenario, onUpdateScenario }: OperationsTabProps
         </div>
       )}
 
+      <fieldset
+        disabled={isFrozen}
+        aria-label="Редактирование работ"
+        className="min-w-0 border-0 p-0 disabled:[&_button]:cursor-not-allowed disabled:[&_button]:opacity-40 disabled:[&_input]:cursor-not-allowed disabled:[&_select]:cursor-not-allowed"
+      >
       {/* SUBVIEW 1: OPERATIONS */}
       {subView === 'operations' && (
         <div className="space-y-4">
@@ -283,7 +328,9 @@ export function OperationsTab({ scenario, onUpdateScenario }: OperationsTabProps
             <div className="text-xs text-slate-500">
               {snap?.allocationAudit.checkedLines
                 ? `Контроль сохранения сметы: проверено ${snap.allocationAudit.checkedLines} строк (расхождений: ${snap.allocationAudit.unbalancedCount}).`
-                : 'Операции редактируются прямо в таблице с мгновенным пересчётом на сервере.'}
+                : isFrozen
+                  ? 'Содержимое зафиксированного сценария доступно для просмотра.'
+                  : 'Операции редактируются прямо в таблице с мгновенным пересчётом на сервере.'}
             </div>
             <button
               type="button"
@@ -837,6 +884,7 @@ export function OperationsTab({ scenario, onUpdateScenario }: OperationsTabProps
           </div>
         </div>
       )}
+      </fieldset>
     </div>
   );
 }

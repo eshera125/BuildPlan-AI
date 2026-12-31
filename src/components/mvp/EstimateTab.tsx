@@ -51,7 +51,7 @@ interface EstimateTabProps {
   catalog: CatalogState;
   importProfiles: ImportProfile[];
   openRouterSettings: OpenRouterPublicSettings;
-  onSelectVersion: (versionId: string) => void;
+  onSelectVersion: (versionId: string) => Promise<void>;
   onWorkspaceChanged: () => Promise<void>;
   onGenerateScenarioOps: (
     versionId: string,
@@ -238,8 +238,9 @@ export function EstimateTab({
       setNotice(
         `Создана версия сметы v${created.versionNumber} (${created.reconciliation.includedMoneyRows} денежных позиций, ${formatTaxLabel(created.taxBasis, created.vatRatePct)}). Исходный файл защищён (SHA-256: ${preview.sourceFile.sha256.slice(0, 12)}).`,
       );
+      // The import transaction already selects the created version. Refresh
+      // its originating view; a second PATCH could undo a later selection.
       await onWorkspaceChanged();
-      onSelectVersion(created.id);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Ошибка импорта сметы.');
     } finally {
@@ -535,8 +536,8 @@ export function EstimateTab({
       setNotice(
         `Создана новая версия v${created.versionNumber} без изменения v${activeVersion.versionNumber}.${actualDeltaLabel} Остаток округления: ${created.roundingRemainder ?? '0.00'} ₽.`,
       );
+      // The price-adjustment transaction also selects its new version.
       await onWorkspaceChanged();
-      onSelectVersion(created.id);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Ошибка корректировки расценок.');
     } finally {
@@ -919,7 +920,8 @@ export function EstimateTab({
               <select
                 value={activeVersion.id}
                 onChange={(e) => {
-                  onSelectVersion(e.target.value);
+                  void onSelectVersion(e.target.value).catch(err =>
+                    setError(err instanceof Error ? err.message : 'Не удалось выбрать версию сметы.'));
                   setSelectedLineIds(new Set());
                   setClassification(null);
                 }}
@@ -998,7 +1000,10 @@ export function EstimateTab({
               <button
                 type="button"
                 disabled={isBusy}
-                onClick={() => onGenerateScenarioOps(activeVersion.id, 'operations')}
+                onClick={async () => {
+                  try { await onGenerateScenarioOps(activeVersion.id, 'operations'); }
+                  catch (err) { setError(err instanceof Error ? err.message : 'Не удалось сформировать операции.'); }
+                }}
                 className="whitespace-nowrap rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
               >
                 Сформировать операции в сценарии

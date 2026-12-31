@@ -2,6 +2,7 @@ import type { ApiErrorResponse, SupplyMode, TaxBasis } from '../shared/contracts
 import type {
   AiClassificationResponse,
   AiStructureSuggestionResponse,
+  ApproveBaselineRequest,
   BaselineRecord,
   CatalogState,
   EstimateLine,
@@ -64,6 +65,15 @@ export async function fetchProjectWorkspace(
     signal,
   });
   return parseJson<ProjectWorkspaceResponse>(res);
+}
+
+export async function rememberOpenedProject(projectId: string): Promise<void> {
+  const res = await fetch('/api/v1/mvp/settings/active-project', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ projectId }),
+  });
+  return parseJson<void>(res);
 }
 
 export async function createProject(payload: {
@@ -278,7 +288,7 @@ export async function createScenario(
 
 export async function updateScenario(
   scenarioId: string,
-  scenario: Partial<ScenarioRecord> & { requestSeq?: number },
+  scenario: Partial<ScenarioRecord> & { requestSeq?: number; editorSessionId?: string },
   signal?: AbortSignal,
 ): Promise<ScenarioRecord> {
   const res = await fetch(`/api/v1/mvp/scenarios/${encodeURIComponent(scenarioId)}`, {
@@ -333,7 +343,7 @@ export async function exploreScenario(
 
 export async function approveProjectBaseline(
   projectId: string,
-  payload: { scenarioId: string; title: string; confirmPreliminary?: boolean },
+  payload: ApproveBaselineRequest,
 ): Promise<BaselineRecord> {
   const res = await fetch(`/api/v1/mvp/projects/${encodeURIComponent(projectId)}/baselines`, {
     method: 'POST',
@@ -346,7 +356,7 @@ export async function approveProjectBaseline(
 export async function downloadProjectExport(
   projectId: string,
   payload: ExportRequest & { scenarioId?: string; baselineId?: string },
-): Promise<{ blob: Blob; fileName: string; sha256: string | null }> {
+): Promise<{ blob: Blob; fileName: string; sha256: string | null; snapshotId: string | null }> {
   const res = await fetch(`/api/v1/mvp/projects/${encodeURIComponent(projectId)}/export`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -360,7 +370,7 @@ export async function downloadProjectExport(
   const match = disp.match(/filename="([^"]+)"/);
   const fileName = match?.[1] ?? `BuildPlan_Export.${payload.format}`;
   const sha256 = res.headers.get('X-Export-Sha256');
-  return { blob, fileName, sha256 };
+  return { blob, fileName, sha256, snapshotId: res.headers.get('X-Export-Snapshot-Id') };
 }
 
 export async function saveOpenRouterSettings(payload: {

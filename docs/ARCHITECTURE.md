@@ -2,6 +2,8 @@
 
 ## Фактический стек и ограничения
 
+Снимок `MvpCalculationSnapshot` хранит `normalizedEstimate` (идентификатор и название версии, снимок полей строк для 14 колонок XLSX). Для старых записей поле необязательно. Исторические данные не мигрируются из изменяемой черновой сметы: если сохранённых строк нет, API отказывает только в нормализованной выгрузке. Договорной и рабочий графики по-прежнему читают результаты расчёта из снимка, а не поля сметы.
+
 Модульный монолит на **TypeScript + Node.js 22 + Express 4 + Zod + `decimal.js` + SQLite (`node:sqlite`)**, фронтенд **React 19 + TypeScript + Vite 6 + Tailwind CSS v4** и отдельный автономный Windows-лаунчер в `launcher/` на **C# / .NET 10 WinForms** (self-contained `win-x64`, без Electron/Tauri/Docker/Python).
 
 - **Точная арифметика**: `decimal.js` (`ROUND_HALF_UP` до `0.01`) во всех финансовых и ресурсных модулях; денежные значения и объёмы в JSON и SQLite хранятся каноническими строками (без `Number`/float).
@@ -102,7 +104,7 @@ BuildPlan-AI/
 | Версии смет | `PUT /estimate-versions/:versionId/lines`, `POST /estimate-versions/:versionId/confirm`, `POST /estimate-versions/:versionId/adjust-prices`, `POST /estimate-versions/:versionId/classify` |
 | Справочники | `PUT /catalog`, `POST /catalog/learn-mappings` |
 | Сценарии и расчёт | `POST /projects/:projectId/scenarios`, `PUT /scenarios/:scenarioId`, `POST /scenarios/:scenarioId/freeze`, `POST /scenarios/:scenarioId/generate-from-estimate`, `POST /scenarios/:scenarioId/explore`, `GET /scenarios/:scenarioId/schedule-window`, `DELETE /scenarios/:scenarioId` |
-| Базовый план и экспорт | `POST /projects/:projectId/baselines`, `POST /projects/:projectId/export` |
+| Базовый план и экспорт | `POST /projects/:projectId/baselines`, `POST /projects/:projectId/export` (JSON) или `GET` (query); контракт снимка и ошибок — [EXPORT.md](EXPORT.md) |
 | Настройки и резервные копии | `PUT /settings/openrouter`, `GET /storage/backup` (потоковая отдача), `POST /storage/restore` (`multipart/form-data` до 512 МБ `.json`/`.json.gz` или JSON) |
 
 ## Разделение ответственности

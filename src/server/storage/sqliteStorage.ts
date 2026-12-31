@@ -243,6 +243,7 @@ export class SqliteMvpStorage implements MvpStorageAdapter {
       const profilesRaw = meta.get('importProfiles');
       const openRouterRaw = meta.get('openRouter');
       const schemaVersionRaw = meta.get('schemaVersion');
+      const lastOpenedRaw = meta.get('lastOpenedProjectId');
 
       if (!catalogRaw || !openRouterRaw) {
         return null;
@@ -250,6 +251,7 @@ export class SqliteMvpStorage implements MvpStorageAdapter {
 
       const loaded: PersistedMvpDatabase = {
         schemaVersion: schemaVersionRaw ? Number(JSON.parse(schemaVersionRaw)) : 1,
+        ...(lastOpenedRaw ? { lastOpenedProjectId: JSON.parse(lastOpenedRaw) as string } : {}),
         projects,
         sourceFiles,
         estimateVersions,
@@ -321,6 +323,9 @@ export class SqliteMvpStorage implements MvpStorageAdapter {
         'INSERT INTO app_meta (key, value_json, updated_at) VALUES (?, ?, ?)',
       );
       insertMeta.run('schemaVersion', JSON.stringify(state.schemaVersion), now);
+      if (typeof state.lastOpenedProjectId === 'string') {
+        insertMeta.run('lastOpenedProjectId', JSON.stringify(state.lastOpenedProjectId), now);
+      }
       insertMeta.run('catalog', JSON.stringify(state.catalog), now);
       insertMeta.run('importProfiles', JSON.stringify(state.importProfiles), now);
       insertMeta.run('openRouter', JSON.stringify(state.openRouter), now);

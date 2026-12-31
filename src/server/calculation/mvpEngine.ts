@@ -7,6 +7,7 @@ import type {
   GroupScheduleRollup,
   MonthlyProjectLoadSummary,
   MvpCalculationSnapshot,
+  NormalizedEstimateSnapshot,
   ScenarioOperation,
   ScenarioRecord,
   ScheduledOperationResult,
@@ -246,12 +247,14 @@ function buildInvalidMvpSnapshot(
   requestSeq: number | null,
   diagnostics: DiagnosticMessage[],
   missingFields: MissingFieldInfo[],
+  normalizedEstimate: NormalizedEstimateSnapshot | null,
 ): MvpCalculationSnapshot {
   return {
     id: `snap_${crypto.randomUUID().slice(0, 10)}`,
     scenarioId: scenario.id,
     projectId: scenario.projectId,
     estimateVersionId: scenario.estimateVersionId,
+    normalizedEstimate,
     engineVersion: MVP_ENGINE_VERSION,
     inputHash,
     calculatedAt,
@@ -506,6 +509,33 @@ export function calculateMvpScenario(
   const calculatedAt = options?.calculatedAt ?? new Date().toISOString();
   const requestSeq = options?.requestSeq ?? null;
   const inputHash = computeScenarioHash(scenario);
+  const linkedEstimate = options?.estimateVersion;
+  // Capture primitive values at calculation time. Later edits to the same draft
+  // version must not silently change a published revision's normalized XLSX.
+  const normalizedEstimate: NormalizedEstimateSnapshot | null = linkedEstimate &&
+    linkedEstimate.id === scenario.estimateVersionId && linkedEstimate.projectId === scenario.projectId
+    ? {
+      versionId: linkedEstimate.id,
+      label: linkedEstimate.label,
+      lines: linkedEstimate.lines.map((line) => ({
+        sourceSheet: line.sourceSheet,
+        sourceRow: line.sourceRow,
+        code: line.code,
+        section: line.section,
+        rowType: line.rowType,
+        description: line.description,
+        normalizedUnit: line.normalizedUnit,
+        originalUnit: line.originalUnit,
+        quantity: line.quantity,
+        workUnitPrice: line.workUnitPrice,
+        workTotal: line.workTotal,
+        materialTotal: line.materialTotal,
+        combinedTotal: line.combinedTotal,
+        supplyMode: line.supplyMode,
+        logicalLineKey: line.logicalLineKey,
+      })),
+    }
+    : null;
 
   const normTax = normalizeTaxBasis(scenario.taxBasis, scenario.vatRatePct);
   const taxLabel = formatTaxBasisLabel(scenario.taxBasis, scenario.vatRatePct);
@@ -813,6 +843,7 @@ export function calculateMvpScenario(
       requestSeq,
       diagnostics,
       missingFields,
+      normalizedEstimate,
     );
   }
 
@@ -2112,6 +2143,7 @@ export function calculateMvpScenario(
     scenarioId: scenario.id,
     projectId: scenario.projectId,
     estimateVersionId: scenario.estimateVersionId,
+    normalizedEstimate,
     engineVersion: MVP_ENGINE_VERSION,
     inputHash,
     calculatedAt,

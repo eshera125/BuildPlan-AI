@@ -14,6 +14,7 @@ import type {
   ExportRequest,
   ImportProfile,
   MvpBootstrapResponse,
+  MvpCalculationSnapshot,
   ProjectRecord,
   ProjectWorkspaceResponse,
   ScenarioRecord,
@@ -27,6 +28,7 @@ import {
   validateOpenRouterBaseUrl,
 } from '../ai/openRouterAdapter.js';
 import { parseStrictDecimal } from '../calculation/decimalUtils.js';
+import { scheduleExportIssue } from '../../shared/exportAvailability.js';
 import { normalizeUnitKey } from '../calculation/estimateFinance.js';
 import { calculateMvpScenario, MVP_ENGINE_VERSION } from '../calculation/mvpEngine.js';
 import {
@@ -194,6 +196,13 @@ const exportRequestSchema = z.object({
   editionDate: z.string().max(20).default(''),
   notes: z.string().max(500).default(''),
   sourceType: z.enum(['scenario', 'baseline']).default('scenario'),
+  scenarioId: z.string().trim().min(1).max(120).optional(),
+  baselineId: z.string().trim().min(1).max(120).optional(),
+  snapshotId: z.string().trim().min(1).max(120).optional(),
+}).superRefine((request, ctx) => {
+  if (request.sourceType === 'scenario' && !request.snapshotId) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['snapshotId'], message: 'Для выгрузки сценария нужен ID снимка предпросмотра.' });
+  }
 });
 
 const openRouterSettingsSchema = z.object({
@@ -216,11 +225,15 @@ function formatZod(error: z.ZodError) {
 
 export function createMvpRouter(store: MvpDataStore): express.Router {
   const router = express.Router();
+  // Scoped to this server lifetime: HTTP requests from an older process cannot
+  // survive its restart. Each editor instance gets its own sequence namespace.
+  const scenarioEditorSequences = new Map<string, Map<string, number>>();
 
   // --- Bootstrap ---
   router.get('/bootstrap', (_req, res) => {
     const db = store.getState();
-    const activeProject = db.projects.find((p) => !p.archived) ?? db.projects[0] ?? null;
+    const activeProject = db.projects.find((p) => p.id === db.lastOpenedProjectId && !p.archived)
+      ?? db.projects.find((p) => !p.archived) ?? db.projects[0] ?? null;
     const payload: MvpBootstrapResponse = {
       projects: db.projects,
       activeProjectId: activeProject?.id ?? null,
@@ -254,6 +267,25 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
   });
 
   // --- Projects ---
+  // Only an explicit navigation chooses the workspace to resume. Background
+  // GETs for exports, stale reads and independent API clients must not select it.
+  router.put('/settings/active-project', (req, res) => {
+    const parsed = z.object({ projectId: z.string().trim().min(1).max(120) }).safeParse(req.body);
+    if (!parsed.success) { res.status(422).json(formatZod(parsed.error)); return; }
+    const db = store.getState();
+    const project = db.projects.find((p) => p.id === parsed.data.projectId);
+    if (!project) {
+      res.status(404).json({ code: 'PROJECT_NOT_FOUND', message: 'Объект не найден.' });
+      return;
+    }
+    // Archived objects can be opened explicitly, not reselected by default.
+    if (!project.archived && db.lastOpenedProjectId !== project.id) {
+      db.lastOpenedProjectId = project.id;
+      store.persist();
+    }
+    res.sendStatus(204);
+  });
+
   router.get('/projects', (_req, res) => {
     res.json({ projects: store.getState().projects });
   });
@@ -1077,7 +1109,25 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
       return;
     }
 
-    const body = req.body as Partial<ScenarioRecord> & { requestSeq?: number };
+    const body = req.body as Partial<ScenarioRecord> & { requestSeq?: number; editorSessionId?: string };
+    if (body.editorSessionId !== undefined && (
+      typeof body.editorSessionId !== 'string' || body.editorSessionId.length === 0 ||
+      body.editorSessionId.length > 120 || !Number.isSafeInteger(body.requestSeq) || body.requestSeq! < 1
+    )) {
+      res.status(422).json({ code: 'VALIDATION_ERROR', message: 'Некорректный идентификатор редактора или номер изменения.' });
+      return;
+    }
+    const editorSequences = scenarioEditorSequences.get(existing.id) ?? new Map<string, number>();
+    const lastEditorSeq = body.editorSessionId ? editorSequences.get(body.editorSessionId) : undefined;
+    if (lastEditorSeq !== undefined && body.requestSeq! <= lastEditorSeq) {
+      res.status(409).json({
+        code: 'SCENARIO_EDIT_CONFLICT',
+        message: 'Уже сохранена более новая версия сценария.',
+        requestSeq: body.requestSeq,
+        currentRequestSeq: lastEditorSeq,
+      });
+      return;
+    }
     const updated: ScenarioRecord = {
       ...existing,
       name: typeof body.name === 'string' && body.name.trim() ? body.name.trim() : existing.name,
@@ -1121,6 +1171,10 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
 
     db.scenarios[idx] = updated;
     store.persist();
+    if (body.editorSessionId && body.requestSeq !== undefined) {
+      editorSequences.set(body.editorSessionId, body.requestSeq);
+      scenarioEditorSequences.set(existing.id, editorSequences);
+    }
     res.json(updated);
   });
 
@@ -1281,7 +1335,17 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
       res.status(404).json({ code: 'PROJECT_NOT_FOUND', message: 'Объект не найден.' });
       return;
     }
-    const body = req.body as { scenarioId?: string; title?: string; confirmPreliminary?: boolean };
+    const parsed = z.object({
+      scenarioId: z.string().min(1),
+      snapshotId: z.string().min(1),
+      title: z.string().optional(),
+      confirmPreliminary: z.boolean().optional(),
+    }).safeParse(req.body);
+    if (!parsed.success) {
+      res.status(422).json(formatZod(parsed.error));
+      return;
+    }
+    const body = parsed.data;
     const scenario = db.scenarios.find(
       (s) => s.id === body.scenarioId && s.projectId === project.id,
     );
@@ -1289,10 +1353,25 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
       res.status(404).json({ code: 'SCENARIO_NOT_FOUND', message: 'Сценарий не найден.' });
       return;
     }
-    const ev = scenario.estimateVersionId
-      ? db.estimateVersions.find((e) => e.id === scenario.estimateVersionId) ?? null
-      : null;
-    const snap = calculateMvpScenario(scenario, { estimateVersion: ev });
+    // Approval is of the displayed, persisted calculation, never a new calculation
+    // against mutable estimate inputs. This is also true for frozen scenarios.
+    const snap = scenario.latestSnapshot;
+    if (!snap || snap.id !== body.snapshotId) {
+      res.status(409).json({
+        code: 'SNAPSHOT_CONFLICT',
+        message: 'Снимок сценария изменился. Предпросмотр необходимо обновить и проверить перед утверждением.',
+        requestedSnapshotId: body.snapshotId,
+        currentSnapshotId: snap?.id ?? null,
+      });
+      return;
+    }
+    if (snap.estimateVersionId && snap.normalizedEstimate?.versionId !== snap.estimateVersionId) {
+      res.status(409).json({
+        code: 'NORMALIZED_ESTIMATE_SNAPSHOT_UNAVAILABLE',
+        message: 'Снимок не содержит зафиксированных строк сметы. Пересчитайте сценарий (для зафиксированного — его копию), проверьте предпросмотр и утвердите новый снимок.',
+      });
+      return;
+    }
 
     if (snap.status === 'invalid') {
       res.status(422).json({
@@ -1328,7 +1407,7 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
   });
 
   // --- P5: Exports (XLSX & PDF from Snapshot) ---
-  router.post('/projects/:projectId/export', async (req, res, next) => {
+  const exportProject: express.RequestHandler = async (req, res, next) => {
     try {
       const db = store.getState();
       const project = db.projects.find((p) => p.id === req.params.projectId);
@@ -1337,21 +1416,35 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
         return;
       }
 
-      const parsed = exportRequestSchema.safeParse(req.body);
+      const payload = req.method === 'GET'
+        ? Object.fromEntries(Object.entries(req.query).map(([key, value]) => [
+            key,
+            ['includeVolumes', 'includeContractSums', 'includeMilestones'].includes(key) &&
+              (value === 'true' || value === 'false') ? value === 'true' : value,
+          ]))
+        : req.body;
+      const parsed = exportRequestSchema.safeParse(payload);
       if (!parsed.success) {
         res.status(422).json(formatZod(parsed.error));
         return;
       }
       const exportReq: ExportRequest = parsed.data;
-      const bodyExtra = req.body as { scenarioId?: string; baselineId?: string };
+      const { scenarioId, baselineId } = parsed.data;
 
-      let snapshot = null;
+      let snapshot: MvpCalculationSnapshot;
       let isBaseline = false;
-      let estimateVersion: EstimateVersion | null = null;
-
+      let selectedScenarioId: string | null = null;
+      const snapshotConflict = (currentSnapshotId: string | null) => {
+        res.status(409).json({
+          code: 'SNAPSHOT_CONFLICT',
+          message: 'Снимок сценария изменился. Обновите предпросмотр перед выгрузкой.',
+          requestedSnapshotId: exportReq.snapshotId,
+          currentSnapshotId,
+        });
+      };
       if (exportReq.sourceType === 'baseline') {
-        const baseline = bodyExtra.baselineId
-          ? db.baselines.find((b) => b.id === bodyExtra.baselineId && b.projectId === project.id)
+        const baseline = baselineId
+          ? db.baselines.find((b) => b.id === baselineId && b.projectId === project.id)
           : db.baselines.find((b) => b.projectId === project.id && b.id === project.baselineId) ??
             db.baselines.find((b) => b.projectId === project.id);
         if (!baseline) {
@@ -1363,14 +1456,9 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
         }
         snapshot = baseline.snapshot;
         isBaseline = true;
-        estimateVersion = snapshot.estimateVersionId
-          ? db.estimateVersions.find(
-              (e) => e.id === snapshot!.estimateVersionId && e.projectId === project.id,
-            ) ?? null
-          : null;
       } else {
-        const scenario = bodyExtra.scenarioId
-          ? db.scenarios.find((s) => s.id === bodyExtra.scenarioId && s.projectId === project.id)
+        const scenario = scenarioId
+          ? db.scenarios.find((s) => s.id === scenarioId && s.projectId === project.id)
           : db.scenarios.find((s) => s.projectId === project.id && s.id === project.activeScenarioId) ??
             db.scenarios.find((s) => s.projectId === project.id);
         if (!scenario) {
@@ -1380,12 +1468,13 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
           });
           return;
         }
-        estimateVersion = scenario.estimateVersionId
-          ? db.estimateVersions.find(
-              (e) => e.id === scenario.estimateVersionId && e.projectId === project.id,
-            ) ?? null
-          : null;
-        snapshot = scenario.latestSnapshot ?? calculateMvpScenario(scenario, { estimateVersion });
+        selectedScenarioId = scenario.id;
+        const latestSnapshot = scenario.latestSnapshot;
+        if (!latestSnapshot || latestSnapshot.id !== exportReq.snapshotId) {
+          snapshotConflict(latestSnapshot?.id ?? null);
+          return;
+        }
+        snapshot = latestSnapshot;
       }
 
       if (exportReq.format === 'pdf' && (exportReq.mode === 'economics' || exportReq.mode === 'normalized_estimate')) {
@@ -1396,18 +1485,38 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
         return;
       }
 
+      if (exportReq.mode === 'normalized_estimate' &&
+        (!snapshot.normalizedEstimate || snapshot.normalizedEstimate.versionId !== snapshot.estimateVersionId)) {
+        res.status(409).json({
+          code: 'NORMALIZED_ESTIMATE_SNAPSHOT_UNAVAILABLE',
+          message: !snapshot.estimateVersionId
+            ? 'К этому снимку не привязана смета. Привяжите смету и создайте новый снимок.'
+            : isBaseline
+              ? 'Этот базовый план создан без зафиксированных строк сметы. Для выгрузки нужен новый базовый план.'
+              : 'Этот снимок создан без зафиксированных строк сметы. Пересчитайте сценарий, затем снова выгрузите смету.',
+        });
+        return;
+      }
+
+      const scaleIssue = scheduleExportIssue(snapshot.schedule, exportReq.mode, exportReq.scale);
+      if (scaleIssue) {
+        res.status(422).json(scaleIssue);
+        return;
+      }
+
+      snapshot = structuredClone(snapshot);
+      const exportProjectRecord = structuredClone(project);
       const { generatePdfExport, generateXlsxExport } = await import('../export/exporters.js');
       const buffer =
         exportReq.format === 'xlsx'
           ? await generateXlsxExport({
-              project,
+              project: exportProjectRecord,
               snapshot,
               request: exportReq,
               isBaseline,
-              estimateVersion,
             })
           : await generatePdfExport({
-              project,
+              project: exportProjectRecord,
               snapshot,
               request: exportReq,
               isBaseline,
@@ -1423,7 +1532,8 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
               ? 'Economics'
               : 'Normalized_Estimate';
       const safeCode = (project.code || 'Project').replace(/[^a-zA-Z0-9_-]/g, '_');
-      const fileName = `BuildPlan_${safeCode}_${modeSlug}_${snapshot.id.slice(0, 8)}.${exportReq.format}`;
+      const revision = snapshot.id.replace(/^snap_/, '').replace(/[^a-zA-Z0-9_-]/g, '_');
+      const fileName = `BuildPlan_${safeCode}_${modeSlug}_${revision}.${exportReq.format}`;
 
       const artifact: ExportArtifactRecord = {
         id: `exp_${crypto.randomUUID().slice(0, 8)}`,
@@ -1436,8 +1546,20 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
         createdAt: new Date().toISOString(),
         isBaseline,
       };
-      db.exports.unshift(artifact);
-      if (db.exports.length > 50) db.exports.length = 50;
+      // Rendering is asynchronous; use current storage (a failed write may have
+      // replaced its state) and reject any newer scenario revision before recording.
+      const currentDb = store.getState();
+      if (selectedScenarioId !== null) {
+        const currentSnapshotId = currentDb.scenarios.find(
+          (scenario) => scenario.id === selectedScenarioId && scenario.projectId === project.id,
+        )?.latestSnapshot?.id ?? null;
+        if (currentSnapshotId !== snapshot.id) {
+          snapshotConflict(currentSnapshotId);
+          return;
+        }
+      }
+      currentDb.exports.unshift(artifact);
+      if (currentDb.exports.length > 50) currentDb.exports.length = 50;
       store.persist();
 
       res.setHeader(
@@ -1447,13 +1569,17 @@ export function createMvpRouter(store: MvpDataStore): express.Router {
           : 'application/pdf',
       );
       res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Export-Snapshot-Id', snapshot.id);
       res.setHeader('X-Export-Artifact-Id', artifact.id);
       res.setHeader('X-Export-Sha256', sha256);
       res.send(buffer);
     } catch (err) {
       next(err);
     }
-  });
+  };
+  router.post('/projects/:projectId/export', exportProject);
+  router.get('/projects/:projectId/export', exportProject);
 
   // --- Settings (OpenRouter — API key NEVER leaves server!) ---
   router.get('/settings/openrouter', (_req, res) => {

@@ -588,11 +588,23 @@ export interface AllocationAuditItem {
   status?: 'balanced' | 'unallocated' | 'imbalanced';
 }
 
+/** Immutable projection of the linked estimate, sufficient to render normalized XLSX. */
+export interface NormalizedEstimateSnapshot {
+  versionId: string;
+  label: string;
+  lines: Array<Pick<EstimateLine,
+    'sourceSheet' | 'sourceRow' | 'code' | 'section' | 'rowType' | 'description' |
+    'normalizedUnit' | 'originalUnit' | 'quantity' | 'workUnitPrice' | 'workTotal' |
+    'materialTotal' | 'combinedTotal' | 'supplyMode' | 'logicalLineKey'>>;
+}
+
 export interface MvpCalculationSnapshot {
   id: string;
   scenarioId: string;
   projectId: string;
   estimateVersionId: string | null;
+  /** Absent in legacy snapshots: never substitute the current mutable estimate. */
+  normalizedEstimate?: NormalizedEstimateSnapshot | null;
   engineVersion: string;
   inputHash: string;
   calculatedAt: string;
@@ -623,6 +635,13 @@ export interface BaselineRecord {
   title: string;
   approvedAt: string;
   snapshot: MvpCalculationSnapshot;
+}
+
+export interface ApproveBaselineRequest {
+  scenarioId: string;
+  snapshotId: string;
+  title?: string;
+  confirmPreliminary?: boolean;
 }
 
 // --- P4 Scenario Solver ---
@@ -706,6 +725,8 @@ export interface ExportRequest {
   editionDate: string;
   notes: string;
   sourceType: 'scenario' | 'baseline';
+  /** Required for scenario exports: the exact saved snapshot displayed in preview. */
+  snapshotId?: string;
 }
 
 export interface ExportArtifactRecord {

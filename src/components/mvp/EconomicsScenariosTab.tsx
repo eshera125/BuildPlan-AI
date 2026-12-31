@@ -8,14 +8,15 @@ import type {
   ScenarioRecord,
   ScenarioVariantCandidate,
 } from '../../shared/mvpContracts';
-import { exploreScenario } from '../../api/mvpClient';
+import { exploreScenario, MvpApiError } from '../../api/mvpClient';
 import { formatPct, formatRuDate, formatRub, formatTaxLabel } from '../../utils/formatters';
+import type { ScenarioSaveState } from '../../utils/scenarioSaveQueue';
 
 interface EconomicsScenariosTabProps {
   scenarios: ScenarioRecord[];
   activeScenario: ScenarioRecord;
   activeBaseline: BaselineRecord | null;
-  isCalculating: boolean;
+  editState: ScenarioSaveState['kind'];
   onSelectScenario: (scenarioId: string) => void;
   onUpdateScenario: (patch: Partial<ScenarioRecord>) => void;
   onCloneScenario: (name: string) => Promise<void>;
@@ -28,9 +29,9 @@ export function EconomicsScenariosTab({
   scenarios,
   activeScenario,
   activeBaseline,
-  isCalculating,
+  editState,
   onSelectScenario,
-  onUpdateScenario,
+  onUpdateScenario: editScenario,
   onCloneScenario,
   onFreezeScenario,
   onDeleteScenario,
@@ -38,7 +39,7 @@ export function EconomicsScenariosTab({
 }: EconomicsScenariosTabProps) {
   const [cloneName, setCloneName] = useState('');
   const [baselineTitle, setBaselineTitle] = useState('Утверждённый базовый план');
-  const [confirmPreliminary, setConfirmPreliminary] = useState(false);
+  const [confirmedPreliminarySnapshotId, setConfirmedPreliminarySnapshotId] = useState<string | null>(null);
   const [exploreMode, setExploreMode] = useState<ScenarioMode>('fixed_deadline');
   const [exploreTargetDate, setExploreTargetDate] = useState(
     activeScenario.contractualFinishDate ?? '2027-03-19',
@@ -51,8 +52,15 @@ export function EconomicsScenariosTab({
   const [error, setError] = useState<string | null>(null);
 
   const snap = activeScenario.latestSnapshot;
+  const confirmPreliminary = !!snap && confirmedPreliminarySnapshotId === snap.id;
+  const unsettled = editState !== 'ready';
   const isFrozen = activeScenario.isFrozen;
   const taxLabel = formatTaxLabel(activeScenario.taxBasis, activeScenario.vatRatePct);
+  const onUpdateScenario = (patch: Partial<ScenarioRecord>) => {
+    setNotice(null);
+    setError(null);
+    editScenario(patch);
+  };
 
   const updatePoolCrews = (poolId: string, deltaOrValue: number, isAbsolute = false) => {
     if (isFrozen) return;
@@ -147,7 +155,10 @@ export function EconomicsScenariosTab({
       await onApproveBaseline(baselineTitle.trim() || 'Базовый план', confirmPreliminary);
       setNotice('Базовый план утверждён и сохранён как неизменяемый снимок.');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Не удалось утвердить базовый план.');
+      setConfirmedPreliminarySnapshotId(null);
+      setError(err instanceof MvpApiError && err.code === 'SNAPSHOT_CONFLICT'
+        ? 'Снимок сценария изменился. Предпросмотр обновлён. Проверьте новую редакцию перед утверждением.'
+        : err instanceof Error ? err.message : 'Не удалось утвердить базовый план.');
     }
   };
 
@@ -185,9 +196,16 @@ export function EconomicsScenariosTab({
           />
           <button
             type="button"
+            disabled={unsettled}
             onClick={async () => {
-              await onCloneScenario(cloneName.trim() || `${activeScenario.name} (копия)`);
-              setCloneName('');
+              setError(null);
+              setNotice(null);
+              try {
+                await onCloneScenario(cloneName.trim() || `${activeScenario.name} (копия)`);
+                setCloneName('');
+              } catch (err) {
+                setError(err instanceof Error ? err.message : 'Не удалось создать копию.');
+              }
             }}
             className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg bg-slate-900 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-slate-800"
           >
@@ -197,6 +215,7 @@ export function EconomicsScenariosTab({
           {!isFrozen && (
             <button
               type="button"
+              disabled={unsettled}
               onClick={() => void handleFreeze()}
               className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
             >
@@ -215,7 +234,7 @@ export function EconomicsScenariosTab({
         </div>
       )}
 
-      {notice && (
+      {notice && !unsettled && (
         <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs text-emerald-900">
           {notice}
         </div>
@@ -232,9 +251,6 @@ export function EconomicsScenariosTab({
         <div className="space-y-5 rounded-xl border border-slate-200 bg-white p-5 lg:col-span-5">
           <div className="flex items-center justify-between">
             <h2 className="text-base font-bold text-slate-900">Рычаги управления сценарием</h2>
-            {isCalculating && (
-              <span className="text-xs font-medium text-blue-700">Пересчёт…</span>
-            )}
           </div>
 
           {/* Resource pools quick sliders + +/- controls + staffingType */}
@@ -531,6 +547,7 @@ export function EconomicsScenariosTab({
               <ShieldCheck className="h-4 w-4 text-emerald-700" />
               Утвердить как неизменяемый базовый план
             </div>
+            {snap && <p className="text-[11px] text-slate-500">Редакция: {snap.id}</p>}
             <input
               type="text"
               value={baselineTitle}
@@ -542,15 +559,16 @@ export function EconomicsScenariosTab({
                 <input
                   type="checkbox"
                   checked={confirmPreliminary}
-                  onChange={(e) => setConfirmPreliminary(e.target.checked)}
+                  onChange={(e) => setConfirmedPreliminarySnapshotId(e.target.checked ? snap.id : null)}
                 />
                 Подтверждаю допущения при неполном расчёте / просрочке
               </label>
             )}
             <button
               type="button"
+              disabled={unsettled || !snap}
               onClick={handleApprove}
-              className="w-full rounded-lg bg-emerald-700 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-800"
+              className="w-full rounded-lg bg-emerald-700 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
             >
               Зафиксировать базовый план
             </button>
@@ -718,7 +736,7 @@ export function EconomicsScenariosTab({
             </label>
             <button
               type="button"
-              disabled={exploring}
+              disabled={exploring || unsettled}
               onClick={handleRunExplorer}
               className="rounded-lg bg-blue-700 px-4 py-1.5 font-semibold text-white hover:bg-blue-800 disabled:opacity-50"
             >
@@ -804,8 +822,9 @@ export function EconomicsScenariosTab({
                         <td className="px-3 py-2 text-right">
                           <button
                             type="button"
+                            disabled={isFrozen || unsettled}
                             onClick={() => applyCandidate(c)}
-                            className="whitespace-nowrap rounded border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-800 hover:bg-slate-50"
+                            className="whitespace-nowrap rounded border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-40"
                           >
                             Применить
                           </button>
@@ -849,8 +868,8 @@ export function EconomicsScenariosTab({
             </thead>
             <tbody className="divide-y divide-slate-100">
               {scenarios.map((s) => {
-                const sn = s.latestSnapshot;
                 const isActive = s.id === activeScenario.id;
+                const sn = isActive ? snap : s.latestSnapshot;
                 return (
                   <tr key={s.id} className={isActive ? 'bg-blue-50/40' : 'hover:bg-slate-50'}>
                     <td className="px-4 py-3">
@@ -872,7 +891,7 @@ export function EconomicsScenariosTab({
                               : 'text-rose-700'
                         }`}
                       >
-                        {sn?.statusLabel ?? '—'}
+                        {isActive && unsettled ? (editState === 'pending' ? 'Ожидает расчёта' : 'Изменения не записаны') : sn?.statusLabel ?? '—'}
                       </span>
                     </td>
                     <td className="whitespace-nowrap px-3 py-3 font-mono tabular-nums">
@@ -884,7 +903,7 @@ export function EconomicsScenariosTab({
                       )}
                     </td>
                     <td className="px-3 py-3 text-right font-mono tabular-nums">
-                      {sn?.schedule.peakHeadcount ?? 0}
+                      {sn?.schedule.peakHeadcount ?? '—'}
                     </td>
                     <td className="whitespace-nowrap px-3 py-3 text-right font-mono tabular-nums">
                       {formatRub(sn?.economics.revenueTotal)}
@@ -914,7 +933,13 @@ export function EconomicsScenariosTab({
                         {scenarios.length > 1 && !s.isFrozen && (
                           <button
                             type="button"
-                            onClick={() => void onDeleteScenario(s.id)}
+                            disabled={unsettled}
+                            onClick={async () => {
+                              setError(null);
+                              setNotice(null);
+                              try { await onDeleteScenario(s.id); }
+                              catch (err) { setError(err instanceof Error ? err.message : 'Не удалось удалить сценарий.'); }
+                            }}
                             className="inline-flex h-7 w-7 items-center justify-center rounded border border-slate-200 text-slate-400 hover:text-rose-700"
                           >
                             <Trash2 className="h-3.5 w-3.5" />

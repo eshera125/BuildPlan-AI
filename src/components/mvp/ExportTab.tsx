@@ -12,14 +12,19 @@ import type {
   ProjectRecord,
   ScenarioRecord,
 } from '../../shared/mvpContracts';
-import { downloadProjectExport, triggerBlobDownload } from '../../api/mvpClient';
+import { downloadProjectExport, MvpApiError, triggerBlobDownload } from '../../api/mvpClient';
+import { scheduleExportIssue } from '../../shared/exportAvailability';
 import { formatRuDate, formatRuTimestamp, formatRub } from '../../utils/formatters';
+import type { ScenarioSaveState } from '../../utils/scenarioSaveQueue';
 
 interface ExportTabProps {
   project: ProjectRecord;
   activeScenario: ScenarioRecord | null;
   activeBaseline: BaselineRecord | null;
   exportsHistory: ExportArtifactRecord[];
+  editState: ScenarioSaveState['kind'];
+  isCurrentView: () => boolean;
+  onRefreshPreview: () => Promise<void>;
   onExportCompleted: () => Promise<void>;
 }
 
@@ -28,6 +33,9 @@ export function ExportTab({
   activeScenario,
   activeBaseline,
   exportsHistory,
+  editState,
+  isCurrentView,
+  onRefreshPreview,
   onExportCompleted,
 }: ExportTabProps) {
   const [sourceType, setSourceType] = useState<'baseline' | 'scenario'>(
@@ -51,16 +59,51 @@ export function ExportTab({
   const [exportingFormat, setExportingFormat] = useState<ExportFormat | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [conflictId, setConflictId] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
 
-  const previewSnap =
-    sourceType === 'baseline' && activeBaseline
-      ? activeBaseline.snapshot
+  const candidate =
+    sourceType === 'baseline'
+      ? activeBaseline?.snapshot ?? null
       : activeScenario?.latestSnapshot ?? null;
+  const previewSnap = candidate?.projectId === project.id &&
+    candidate.scenarioId === (sourceType === 'baseline' ? activeBaseline?.scenarioId : activeScenario?.id)
+    ? candidate : null;
+  const estimate = previewSnap?.normalizedEstimate;
+  const frozenEstimate = estimate && estimate.versionId === previewSnap?.estimateVersionId ? estimate : null;
+  const missingEstimate = mode === 'normalized_estimate' && previewSnap && !frozenEstimate
+    ? sourceType === 'baseline'
+      ? 'В этом базовом плане не зафиксированы строки сметы. Для этой выгрузки нужен новый базовый план со связанной сметой.'
+      : !previewSnap.estimateVersionId
+        ? 'У этого сценария нет связанной сметы. На вкладке «Смета» выберите версию и сформируйте операции.'
+        : activeScenario?.isFrozen
+          ? 'В этом снимке не зафиксированы строки сметы. Создайте редактируемую копию сценария для новой выгрузки.'
+          : 'В этом снимке не зафиксированы строки сметы. Сохраните изменение сценария, чтобы получить новый снимок.'
+    : null;
+  const conflict = sourceType === 'scenario' && !!conflictId && conflictId === previewSnap?.id;
+  const blockedReason = sourceType === 'scenario' && editState === 'pending' ? 'Выгрузка сценария недоступна до завершения пересчёта.' :
+    sourceType === 'scenario' && editState === 'error' ? 'Выгрузка сценария недоступна: сначала сохраните изменения.' :
+    conflict ? 'Сценарий изменён на сервере. Обновите предпросмотр перед выгрузкой.' :
+    missingEstimate ?? (previewSnap && scheduleExportIssue(previewSnap.schedule, mode, scale)?.message);
+
+  const selectSource = (source: 'scenario' | 'baseline') => {
+    setSourceType(source);
+    setError(null);
+    setNotice(null);
+  };
+  const refreshPreview = async () => {
+    setRefreshing(true);
+    setError(null);
+    try { await onRefreshPreview(); setConflictId(null); }
+    catch (err) { setError(err instanceof Error ? err.message : 'Не удалось обновить предпросмотр.'); }
+    finally { setRefreshing(false); }
+  };
 
   const isContract = mode === 'contract';
   const pdfAllowed = mode === 'contract' || mode === 'production';
 
   const handleExport = async (format: ExportFormat) => {
+    if (!isCurrentView() || !previewSnap || blockedReason || exportingFormat || refreshing) return;
     setExportingFormat(format);
     setError(null);
     setNotice(null);
@@ -82,14 +125,23 @@ export function ExportTab({
         editionDate: new Date().toISOString().slice(0, 10),
         notes,
         sourceType,
-        scenarioId: activeScenario?.id,
-        baselineId: activeBaseline?.id,
+        snapshotId: previewSnap.id,
+        ...(sourceType === 'baseline' ? { baselineId: activeBaseline?.id } : { scenarioId: activeScenario?.id }),
       });
+      // The server may finish an allowed export for A after the user chose B.
+      // Do not download A from a view that no longer owns that action.
+      if (!isCurrentView()) return;
+      if (res.snapshotId !== previewSnap.id) throw new Error('Выгрузка не соответствует снимку предпросмотра; файл не скачан.');
       triggerBlobDownload(res.blob, res.fileName);
       setNotice(`Файл «${res.fileName}» сформирован из снимка и скачан.`);
-      await onExportCompleted();
+      try { await onExportCompleted(); }
+      catch { setError('Файл скачан, но журнал выгрузок не удалось обновить.'); }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Ошибка генерации экспорта.');
+      if (sourceType === 'scenario' && err instanceof MvpApiError && err.code === 'SNAPSHOT_CONFLICT') {
+        setConflictId(previewSnap.id);
+      } else {
+        setError(err instanceof Error ? err.message : 'Ошибка генерации экспорта.');
+      }
     } finally {
       setExportingFormat(null);
     }
@@ -124,7 +176,7 @@ export function ExportTab({
               <button
                 type="button"
                 disabled={!activeBaseline}
-                onClick={() => setSourceType('baseline')}
+                onClick={() => selectSource('baseline')}
                 className={`rounded-lg border px-3 py-2 text-left text-xs ${
                   sourceType === 'baseline' && activeBaseline
                     ? 'border-blue-600 bg-blue-50/50 font-semibold text-blue-900'
@@ -138,7 +190,7 @@ export function ExportTab({
               </button>
               <button
                 type="button"
-                onClick={() => setSourceType('scenario')}
+                onClick={() => selectSource('scenario')}
                 className={`rounded-lg border px-3 py-2 text-left text-xs ${
                   sourceType === 'scenario'
                     ? 'border-blue-600 bg-blue-50/50 font-semibold text-blue-900'
@@ -316,10 +368,19 @@ export function ExportTab({
             </>
           )}
 
+          {blockedReason && (
+            <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900" role="status">
+              {blockedReason}{' '}
+              {conflict && (
+                <button type="button" disabled={refreshing} className="font-semibold underline"
+                  onClick={() => void refreshPreview()}>{refreshing ? 'Обновление…' : 'Обновить предпросмотр'}</button>
+              )}
+            </div>
+          )}
           <div className="flex flex-wrap gap-3 border-t border-slate-100 pt-4">
             <button
               type="button"
-              disabled={exportingFormat !== null || !previewSnap}
+              disabled={exportingFormat !== null || refreshing || !previewSnap || !!blockedReason}
               onClick={() => void handleExport('xlsx')}
               className="inline-flex flex-1 items-center justify-center gap-2 whitespace-nowrap rounded-lg bg-blue-700 px-4 py-2.5 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-50"
             >
@@ -330,7 +391,7 @@ export function ExportTab({
             {pdfAllowed && (
               <button
                 type="button"
-                disabled={exportingFormat !== null || !previewSnap}
+                disabled={exportingFormat !== null || refreshing || !previewSnap || !!blockedReason}
                 onClick={() => void handleExport('pdf')}
                 className="inline-flex flex-1 items-center justify-center gap-2 whitespace-nowrap rounded-lg bg-slate-900 px-4 py-2.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
               >
@@ -348,16 +409,40 @@ export function ExportTab({
               <div>
                 <h2 className="text-base font-bold text-slate-900">Предпросмотр состава выгрузки</h2>
                 <div className="text-xs text-slate-500">
-                  Снимок: <span className="font-mono">{previewSnap?.id.slice(0, 12) ?? '—'}</span> ·{' '}
+                  Снимок: <span className="font-mono">{previewSnap?.id ?? '—'}</span> ·{' '}
                   {sourceType === 'baseline' && activeBaseline
-                    ? 'Утверждённый базовый план'
+                    ? activeBaseline.snapshot.isComplete ? 'Утверждённый базовый план' : 'Предварительный базовый план (файл будет помечен как проект)'
                     : 'Проект / рабочий сценарий (будет промаркирован как проект)'}
                 </div>
               </div>
               <Download className="h-4 w-4 text-slate-400" />
             </div>
 
-            {previewSnap ? (
+            {mode === 'normalized_estimate' && previewSnap ? (
+              frozenEstimate ? (
+                <div className="mt-4 overflow-x-auto">
+                  <p className="mb-2 text-xs text-slate-600">
+                    Версия сметы: <strong>{frozenEstimate.label}</strong>. Строк в снимке: {frozenEstimate.lines.length}.
+                    {frozenEstimate.lines.length > 20 && ' Здесь показаны первые 20; в XLSX попадут все строки.'}
+                  </p>
+                  <table className="w-full text-left text-xs" aria-label="Строки сметы из снимка">
+                    <thead className="border-b bg-slate-50 text-slate-600"><tr>
+                      <th className="px-3 py-2">Лист / строка</th><th className="px-3 py-2">Наименование</th>
+                      <th className="px-3 py-2 text-right">Объём</th>
+                    </tr></thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {frozenEstimate.lines.slice(0, 20).map((line, i) => (
+                        <tr key={i}>
+                          <td className="px-3 py-2">{line.sourceSheet} / {line.sourceRow}</td>
+                          <td className="px-3 py-2">{line.description}</td>
+                          <td className="whitespace-nowrap px-3 py-2 text-right">{line.quantity ?? '—'} {line.normalizedUnit || line.originalUnit}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : <p className="mt-4 text-xs text-slate-500">Состав сметы для этого снимка недоступен.</p>
+            ) : previewSnap ? (
               <div className="mt-4 overflow-x-auto">
                 <table className="w-full text-left text-xs">
                   <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
@@ -440,7 +525,7 @@ export function ExportTab({
                     <div>
                       <div className="font-mono font-medium text-slate-900">{x.fileName}</div>
                       <div className="text-[11px] text-slate-500">
-                        Снимок {x.snapshotId.slice(0, 10)} · SHA-256 {x.sha256.slice(0, 12)} ·{' '}
+                        Снимок {x.snapshotId} · SHA-256 {x.sha256.slice(0, 12)} ·{' '}
                         {x.isBaseline ? 'Базовый план' : 'Сценарий'}
                       </div>
                     </div>

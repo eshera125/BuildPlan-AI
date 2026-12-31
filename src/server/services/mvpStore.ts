@@ -31,6 +31,8 @@ import {
 
 export interface PersistedMvpDatabase {
   schemaVersion: number;
+  /** Optional UI preference. Legacy databases and backups have no selection. */
+  lastOpenedProjectId?: string;
   projects: ProjectRecord[];
   sourceFiles: SourceFileRecord[];
   estimateVersions: EstimateVersion[];

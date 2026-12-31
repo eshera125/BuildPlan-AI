@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import ExcelJS from 'exceljs';
 import request from 'supertest';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 import type { EstimateVersion, ScenarioOperation, ScenarioRecord } from '../src/shared/mvpContracts.js';
 import {
   classifyLinesWithOpenRouter,
@@ -17,6 +17,7 @@ import {
   exploreScenarioVariants,
 } from '../src/server/calculation/scenarioSolver.js';
 import { generatePdfExport, generateXlsxExport } from '../src/server/export/exporters.js';
+import * as exporters from '../src/server/export/exporters.js';
 import {
   computeEstimateDiff,
   generateSyntheticEstimateWorkbook,
@@ -769,8 +770,91 @@ describe('BuildPlan AI MVP E2E API Flow (U01, U04)', () => {
 
     const baseRes = await request(app)
       .post(`/api/v1/mvp/projects/${projectId}/baselines`)
-      .send({ scenarioId, title: 'Утверждённый план', confirmPreliminary: true });
+      .send({ scenarioId, snapshotId: genRes.body.latestSnapshot.id, title: 'Утверждённый план', confirmPreliminary: true });
     expect(baseRes.status).toBe(201);
+
+    const exportPath = `/api/v1/mvp/projects/${projectId}/export`;
+    const workspacePath = `/api/v1/mvp/projects/${projectId}/workspace`;
+    const previewSnapshotId = genRes.body.latestSnapshot.id as string;
+    const baseSnapshotId = baseRes.body.snapshot.id as string;
+    expect(baseRes.body.snapshot).toEqual(genRes.body.latestSnapshot);
+    const scenarioPayload = { mode: 'contract', format: 'xlsx', sourceType: 'scenario', scenarioId };
+    const missingSnapshot = await request(app).post(exportPath).send(scenarioPayload);
+    expect(missingSnapshot.status).toBe(422);
+    expect(missingSnapshot.body.fields).toEqual(expect.arrayContaining([
+      expect.objectContaining({ field: 'snapshotId' }),
+    ]));
+    const missingGet = await request(app).get(exportPath).query(scenarioPayload);
+    expect(missingGet.status).toBe(422);
+    const corruptSnapshot = await request(app).post(exportPath).send({ ...scenarioPayload, snapshotId: [] });
+    expect(corruptSnapshot.status).toBe(422);
+    expect((await request(app).get(workspacePath)).body.exports).toHaveLength(0);
+
+    const snapshotExport = await request(app).post(exportPath)
+      .send({ ...scenarioPayload, snapshotId: previewSnapshotId })
+      .buffer(true)
+      .parse((res, callback) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => callback(null, Buffer.concat(chunks)));
+      });
+    expect(snapshotExport.status).toBe(200);
+    expect(snapshotExport.headers['x-export-snapshot-id']).toBe(previewSnapshotId);
+    const scenarioWorkbook = new ExcelJS.Workbook();
+    await scenarioWorkbook.xlsx.load(snapshotExport.body);
+    expect(scenarioWorkbook.worksheets[0].getCell('A4').text).toContain(previewSnapshotId.replace(/^snap_/, ''));
+    expect(scenarioWorkbook.worksheets[0].getCell('A4').text).not.toContain(previewSnapshotId);
+    expect(scenarioWorkbook.worksheets[0].getCell('A7').text).toContain('\u041f\u0420\u041e\u0415\u041a\u0422');
+    const beforeEdit = (await request(app).get(workspacePath)).body.exports;
+    expect(beforeEdit).toHaveLength(1);
+    expect(beforeEdit[0]).toMatchObject({
+      id: snapshotExport.headers['x-export-artifact-id'], snapshotId: previewSnapshotId, isBaseline: false,
+    });
+    expect(snapshotExport.headers['content-disposition']).toContain(previewSnapshotId.replace(/^snap_/, ''));
+
+    const editPath = `/api/v1/mvp/scenarios/${scenarioId}`;
+    const newerEdit = await request(app).put(editPath).send({ editorSessionId: 'session-one', requestSeq: 2, targetMarginPct: '28' });
+    expect(newerEdit.status).toBe(200);
+    const staleEdit = await request(app).put(editPath).send({ editorSessionId: 'session-one', requestSeq: 1, targetMarginPct: '18' });
+    expect(staleEdit.status).toBe(409);
+    expect(staleEdit.body).toMatchObject({ code: 'SCENARIO_EDIT_CONFLICT', requestSeq: 1, currentRequestSeq: 2 });
+    const repeatedEdit = await request(app).put(editPath).send({ editorSessionId: 'session-one', requestSeq: 2, targetMarginPct: '19' });
+    expect(repeatedEdit.status).toBe(409);
+    expect((await request(app).get(workspacePath)).body.scenarios.find((scenario: ScenarioRecord) => scenario.id === scenarioId)).toMatchObject({
+      targetMarginPct: '28', latestSnapshot: { id: newerEdit.body.latestSnapshot.id },
+    });
+    const newSession = await request(app).put(editPath).send({ editorSessionId: 'session-two', requestSeq: 1, targetMarginPct: '26' });
+    expect(newSession.status).toBe(200);
+    // Legacy callers without a session still work.
+    const changeRes = await request(app).put(editPath).send({ targetMarginPct: '27' });
+    expect(changeRes.status).toBe(200);
+    const currentSnapshotId = changeRes.body.latestSnapshot.id as string;
+    expect(currentSnapshotId).not.toBe(previewSnapshotId);
+    const outdatedPayload = { ...scenarioPayload, snapshotId: previewSnapshotId };
+    const outdatedPost = await request(app).post(exportPath).send(outdatedPayload);
+    const outdatedGet = await request(app).get(exportPath).query(outdatedPayload);
+    for (const conflict of [outdatedPost, outdatedGet]) {
+      expect(conflict.status).toBe(409);
+      expect(conflict.body).toMatchObject({ code: 'SNAPSHOT_CONFLICT', requestedSnapshotId: previewSnapshotId, currentSnapshotId });
+      expect(conflict.headers['x-export-artifact-id']).toBeUndefined();
+    }
+    expect((await request(app).get(workspacePath)).body.exports).toEqual(beforeEdit);
+
+    const refreshedExport = await request(app).get(exportPath)
+      .query({ ...scenarioPayload, snapshotId: currentSnapshotId, includeVolumes: false })
+      .buffer(true)
+      .parse((res, callback) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => callback(null, Buffer.concat(chunks)));
+      });
+    expect(refreshedExport.status).toBe(200);
+    expect(refreshedExport.headers['x-export-snapshot-id']).toBe(currentSnapshotId);
+    const refreshedWorkbook = new ExcelJS.Workbook();
+    await refreshedWorkbook.xlsx.load(refreshedExport.body);
+    expect(refreshedWorkbook.worksheets[0].getCell('A4').text).toContain(currentSnapshotId.replace(/^snap_/, ''));
+    expect(refreshedWorkbook.worksheets[0].getCell('A4').text).not.toContain(currentSnapshotId);
+    expect(refreshedWorkbook.worksheets[0].getCell('C9').text).not.toBe('Ед. изм.');
 
     const exportRes = await request(app)
       .post(`/api/v1/mvp/projects/${projectId}/export`)
@@ -788,6 +872,13 @@ describe('BuildPlan AI MVP E2E API Flow (U01, U04)', () => {
       });
     expect(exportRes.status).toBe(200);
     expect(exportRes.headers['content-type']).toContain('application/pdf');
+    expect(exportRes.headers['x-export-snapshot-id']).toBe(baseSnapshotId);
+    expect(exportRes.headers['content-disposition']).toContain(baseSnapshotId.replace(/^snap_/, ''));
+    const history = (await request(app).get(workspacePath)).body.exports;
+    expect(history).toHaveLength(3);
+    expect(history[0]).toMatchObject({
+      id: exportRes.headers['x-export-artifact-id'], snapshotId: baseSnapshotId, isBaseline: true,
+    });
 
     // Simulate server restart by closing original app and instantiating a brand new Express app on same dataDir
     closeStorage();
@@ -798,9 +889,73 @@ describe('BuildPlan AI MVP E2E API Flow (U01, U04)', () => {
       expect(wsRes.body.project.name).toBe('Тестовый БЦ «Альфа»');
       expect(wsRes.body.estimateVersions.length).toBe(1);
       expect(wsRes.body.baselines.length).toBe(1);
-      expect(wsRes.body.exports.length).toBe(1);
+      expect(wsRes.body.exports).toEqual(history);
+      expect(wsRes.body.baselines[0].snapshot.id).toBe(baseSnapshotId);
+      expect(wsRes.body.scenarios.find((scenario: ScenarioRecord) => scenario.id === scenarioId).latestSnapshot.id).toBe(currentSnapshotId);
     } finally {
       restarted.closeStorage();
     }
   });
+});
+
+
+it('U02/U04: rejects a scenario revision changed during asynchronous XLSX rendering', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-export-race-'));
+  const { app, closeStorage } = createApiAppWithLifecycle({ dataDir: tmpDir });
+  let releaseRender!: () => void;
+  let markRenderEntered!: () => void;
+  const renderGate = new Promise<void>((resolve) => { releaseRender = resolve; });
+  const renderEntered = new Promise<void>((resolve) => { markRenderEntered = resolve; });
+  const originalRender = exporters.generateXlsxExport;
+  const renderedIds: string[] = [];
+  const renderSpy = vi.spyOn(exporters, 'generateXlsxExport').mockImplementation(async (args) => {
+    renderedIds.push(args.snapshot.id);
+    markRenderEntered();
+    await renderGate;
+    return originalRender(args);
+  });
+  let pendingExport: Promise<request.Response> | undefined;
+  try {
+    const created = await request(app).post('/api/v1/mvp/projects').send({
+      name: 'Synthetic export race', code: 'TEST-RACE', plannedStartDate: '2027-02-01',
+      contractualFinishDate: '2027-04-30', taxBasis: 'without_vat',
+      defaultSupplyMode: 'contractor_supplied', workWeekDays: 5,
+    });
+    expect(created.status).toBe(201);
+    const projectId = created.body.project.id as string;
+    const scenarioId = created.body.scenario.id as string;
+    const requestedSnapshotId = created.body.scenario.latestSnapshot.id as string;
+    const workspacePath = `/api/v1/mvp/projects/${projectId}/workspace`;
+    pendingExport = request(app).post(`/api/v1/mvp/projects/${projectId}/export`).send({
+      sourceType: 'scenario', mode: 'contract', format: 'xlsx', scenarioId, snapshotId: requestedSnapshotId,
+    }).then((response) => response);
+    await Promise.race([
+      renderEntered,
+      pendingExport.then(() => { throw new Error('Export completed before the XLSX renderer was reached.'); }),
+    ]);
+    expect(renderedIds).toEqual([requestedSnapshotId]);
+    const edited = await request(app).put(`/api/v1/mvp/scenarios/${scenarioId}`).send({ targetMarginPct: '29' });
+    expect(edited.status).toBe(200);
+    const currentSnapshotId = edited.body.latestSnapshot.id as string;
+    expect(currentSnapshotId).not.toBe(requestedSnapshotId);
+    expect((await request(app).get(workspacePath)).body.exports).toHaveLength(0);
+
+    releaseRender();
+    const response = await pendingExport;
+    expect(renderSpy).toHaveBeenCalledTimes(1);
+    expect(response.status).toBe(409);
+    expect(response.headers['content-type']).toContain('application/json');
+    expect(response.headers['content-disposition']).toBeUndefined();
+    expect(response.headers['x-export-artifact-id']).toBeUndefined();
+    expect(response.headers['x-export-sha256']).toBeUndefined();
+    expect(Buffer.isBuffer(response.body)).toBe(false);
+    expect(response.body).toMatchObject({ code: 'SNAPSHOT_CONFLICT', requestedSnapshotId, currentSnapshotId });
+    expect((await request(app).get(workspacePath)).body.exports).toHaveLength(0);
+  } finally {
+    releaseRender();
+    await pendingExport?.catch(() => undefined);
+    renderSpy.mockRestore();
+    closeStorage();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
