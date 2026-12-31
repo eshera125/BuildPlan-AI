@@ -12,27 +12,26 @@
 - **Нативный экспорт XLSX и PDF**: договорной ГПР (без утечки внутренней себестоимости/ставок/прибыли), рабочий ГПР с суточной и помесячной численностью, внутренняя экономика и многостраничные кириллические векторные PDF (A3/A4) с горизонтальной пагинацией периодов.
 - **Автономный запуск на Windows (`BuildPlan.exe`)**: C#/.NET 10 WinForms-лаунчер без консольного окна, Microsoft Edge App Mode с отдельным профилем, системный трей, защита локального API на `127.0.0.1` от сторонних сайтов, хранение данных в `%LOCALAPPDATA%\BuildPlanAI\` и сборка портативного ZIP-дистрибутива через GitHub Actions (`.github/workflows/windows-build.yml`).
 
-## Автономный запуск на Windows (рекомендуемый способ)
+## Автономный запуск на Windows 11 x64 (готовый ZIP)
 
-Готовый портативный архив `BuildPlan-AI-Windows-x64-Portable.zip` собирается через GitHub Actions (`.github/workflows/windows-build.yml`) или локально скриптом `scripts/build-portable-windows.ps1` и **не требует установки Node.js, .NET, npm или Git** на компьютере подрядчика.
+Готовый портативный архив `BuildPlan-AI-Windows-x64-Portable.zip` собирается через GitHub Actions (`.github/workflows/windows-build.yml`) или локально скриптом `scripts/build-portable-windows.ps1` и **не требует установки Node.js, npm, Git или .NET SDK** на компьютере подрядчика. Комплектный Node.js 22.14.0 лежит в `runtime\node\node.exe`. Распакуйте ZIP полностью и откройте `BuildPlan.exe`. Цель приёмки: Windows 11 x64. Проверка физического запуска из ZIP и работы трея ведётся отдельно от CI; Windows 10 не заявлена.
 
 Подробная инструкция по сборке, установке, обновлению без потери данных, смене папки данных и диагностике — в **[`docs/WINDOWS_INSTALL.md`](docs/WINDOWS_INSTALL.md)**.
 
 ## Запуск из исходников (разработка / PowerShell)
 
-Требования: **Node.js 22+** (используется встроенный `node:sqlite`, внешние C++-компиляторы и Docker не требуются).
+Требования: **Node.js 22.14.0+ с рабочим встроенным `node:sqlite` и npm**. Для совпадения с CI используйте 22.14.0. .NET 10 SDK нужен только для сборки/тестирования Windows-лаунчера, не для запуска веб-приложения из исходников.
 
-### Windows PowerShell
+### Windows PowerShell 5.1 / PowerShell 7
 ```powershell
 .\scripts\setup.ps1
 .\scripts\start.ps1          # режим разработки
-.\scripts\start.ps1 -Prod    # production-режим
+.\scripts\start.ps1 -Prod    # build:prod → start:prod (собранный prodServer.js)
 ```
 
 ### Linux / macOS / терминал
 ```bash
-cp .env.example .env
-npm install
+npm ci                       # строго по package-lock.json
 npm run dev                  # http://127.0.0.1:3000
 ```
 
@@ -42,14 +41,14 @@ npm run dev                  # http://127.0.0.1:3000
 npm test            # автотесты ядра, финансов, планировщика, SQLite, резервных копий, API и безопасности
 npm run lint        # проверка типов TypeScript (tsc --noEmit) и ESLint
 npm run build:prod  # полная production-сборка клиента (dist/) и автономного сервера (dist-server/)
-npm run start:prod  # запуск собранного сервера без Vite/tsx (node dist-server/server/prodServer.js)
+npm run start:prod  # прямой запуск без Vite/tsx; для проектного .env укажите абсолютный APP_ROOT_DIR
 ```
 
 ## Хранение данных и резервное копирование
 
 - При запуске через `BuildPlan.exe` на Windows данные хранятся отдельно от программы в `%LOCALAPPDATA%\BuildPlanAI\` (`data`, `backups`, `logs`, `browser-profile`, `config`). При запуске из исходников — в `data/buildplan.sqlite` и `data/uploads/` (переопределяется переменной `APP_DATA_DIR`).
 - В разделе **«Настройки»** доступны скачивание полной резервной копии (БД + исходники с SHA-256) и восстановление из `.json` / `.json.gz` (включая крупные архивы > 32 МБ) с обязательным предвосстановительным бэкапом и атомарным откатом при ошибке.
-- Опциональный `OPENROUTER_API_KEY` задаётся только в локальном `.env` (на Windows — `%LOCALAPPDATA%\BuildPlanAI\config\.env`), читается исключительно сервером и никогда не передаётся в браузер или логи.
+- Опциональный `OPENROUTER_API_KEY` задаётся в локальном `.env`: для `BuildPlan.exe` по умолчанию это `%LOCALAPPDATA%\BuildPlanAI\config\.env`, для `scripts/start.ps1` из исходников — `.env` рядом с `package.json`. При `-Prod` явно заданный `APP_ROOT_DIR` имеет приоритет. Содержимое ключа не передаётся в браузер и не записывается в логи.
 
 ## Документация
 

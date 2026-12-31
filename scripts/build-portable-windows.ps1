@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
     Builds and packages the standalone BuildPlan-AI-Windows-x64-Portable.zip distribution.
@@ -27,9 +27,11 @@ Push-Location $RepoRoot
 
 try {
     Write-Host "=== 1. Verifying pinned Node.js 22 runtime with node:sqlite ===" -ForegroundColor Cyan
-    $nodeCmd = Get-Command node -ErrorAction Stop
+    $nodeCmd = Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1
     $nodeExeSource = $nodeCmd.Source
-    $actualNodeVer = (& $nodeExeSource -v).Trim()
+    $actualNodeVer = & $nodeExeSource -v
+    if ($LASTEXITCODE -ne 0) { throw "node -v failed (exit $LASTEXITCODE)." }
+    $actualNodeVer = ([string]$actualNodeVer).Trim()
     Write-Host "PowerShell version: $($PSVersionTable.PSVersion)"
     Write-Host "Found node: $nodeExeSource ($actualNodeVer)"
 
@@ -52,7 +54,9 @@ try {
     if (-not (Test-Path "dist-server/server/prodServer.js")) { throw "dist-server/server/prodServer.js missing after build." }
 
     Write-Host "=== 3. Building self-contained BuildPlan.exe (.NET 10 win-x64) ===" -ForegroundColor Cyan
-    $activeDotnetVer = (dotnet --version).Trim()
+    $activeDotnetVer = dotnet --version
+    if ($LASTEXITCODE -ne 0) { throw "dotnet --version failed (exit $LASTEXITCODE)." }
+    $activeDotnetVer = ([string]$activeDotnetVer).Trim()
     Write-Host "Active .NET SDK (via global.json): $activeDotnetVer"
     if (-not $activeDotnetVer.StartsWith("10.0.")) {
         throw "Expected .NET 10.0.x SDK (via global.json), got $activeDotnetVer."
